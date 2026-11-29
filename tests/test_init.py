@@ -608,11 +608,13 @@ async def _setup_over_http(hass: HomeAssistant, entry, aioclient_mock) -> None:
 
 
 async def test_reload_code_replaces_the_modules(
-    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, monkeypatch
 ) -> None:
     """reload_code re-imports the package, runs async_setup again, sets the entry up."""
     await _setup_over_http(hass, mock_config_entry, aioclient_mock)
     old = sys.modules[PACKAGE]
+    # The running code reports itself as the previous version
+    monkeypatch.setattr(old, "_CODE_VERSION", "2000.1.1.1")
     old_coordinator = mock_config_entry.runtime_data.coordinator
     # async_setup must bring it back
     hass.services.async_remove(DOMAIN, "container_start")
@@ -625,7 +627,13 @@ async def test_reload_code_replaces_the_modules(
     new = sys.modules[PACKAGE]
     assert new is not old
     assert events == [
-        {"domain": DOMAIN, "ok": True, "version": new._CODE_VERSION, "error": None}
+        {
+            "domain": DOMAIN,
+            "ok": True,
+            "version": new._CODE_VERSION,
+            "previous_version": "2000.1.1.1",
+            "error": None,
+        }
     ]
     assert mock_config_entry.state is ConfigEntryState.LOADED
     coordinator = mock_config_entry.runtime_data.coordinator
