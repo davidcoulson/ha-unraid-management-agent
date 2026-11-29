@@ -1234,7 +1234,9 @@ def _register_reload_code(hass: HomeAssistant) -> None:
     async def _reload_code(call: ServiceCall) -> None:
         # A plain hass.data key, so it survives the module swap.
         if hass.data.get(_RELOADING):
-            raise HomeAssistantError(f"{DOMAIN} is already reloading its code")
+            busy = HomeAssistantError(f"{DOMAIN} is already reloading its code")
+            _fire_hot_reload(hass, call, ok=False, error=str(busy))
+            raise busy
         hass.data[_RELOADING] = True
         try:
             await _reload(call)

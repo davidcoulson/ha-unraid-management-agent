@@ -926,9 +926,15 @@ async def test_reload_code_refuses_to_overlap(
 ) -> None:
     """A second call while one is running is refused, and the flag clears after."""
     await _setup_over_http(hass, mock_config_entry, aioclient_mock)
+    events = []
+    hass.bus.async_listen("hot_reload", lambda event: events.append(event.data))
     hass.data["unraid_management_agent_reloading"] = True
     with pytest.raises(HomeAssistantError, match="already reloading"):
         await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    await hass.async_block_till_done()
+    assert [(e["ok"], e["error"]) for e in events] == [
+        (False, f"{DOMAIN} is already reloading its code")
+    ]
     hass.data.pop("unraid_management_agent_reloading")
     await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
     assert "unraid_management_agent_reloading" not in hass.data
