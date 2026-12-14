@@ -1243,6 +1243,9 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         stuck: dict[str, str] = {}  # entry_id -> title: still running the new code
         cleanup_failed: set[str] = set()  # entry_ids whose platforms may outlive a swap
         for entry in entries:  # every entry, even after one that will not unload
+            platforms = [
+                p for p in async_get_platforms(hass, DOMAIN) if p.config_entry is entry
+            ]
             if entry.state in (
                 ConfigEntryState.SETUP_ERROR,
                 ConfigEntryState.SETUP_RETRY,
@@ -1261,8 +1264,12 @@ def _register_reload_code(hass: HomeAssistant) -> None:
                     except Exception:
                         cleaned = False
                     # Older HA reports a platform that never loaded (it still lists it) as a
-                    # failed unload: only one with entities left is a failure.
-                    if not cleaned and platform.entities:
+                    # failed unload: that is a failure only when something of it lives on
+                    # (entities, or a pending retry).
+                    live = platform.entities or getattr(
+                        platform, "_async_cancel_retry_setup", None
+                    )
+                    if not cleaned and live:
                         cleanup_failed.add(entry.entry_id)
             try:
                 ok = await hass.config_entries.async_unload(entry.entry_id)
@@ -1270,6 +1277,9 @@ def _register_reload_code(hass: HomeAssistant) -> None:
                 ok = False
             if ok:
                 unloaded.append(entry)
+                # HA swallows an entity's removal error and still reports success.
+                if any(p.entities for p in platforms):
+                    cleanup_failed.add(entry.entry_id)
             else:
                 stuck[entry.entry_id] = entry.title
         for entry in entries:  # entities may outlive a swap

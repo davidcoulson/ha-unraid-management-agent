@@ -1212,3 +1212,25 @@ async def test_an_entry_removed_during_the_reload_is_skipped(
     assert sys.modules[PACKAGE] is not old
     assert mock_config_entry.state is ConfigEntryState.LOADED
     assert hass.config_entries.async_get_entry(second.entry_id) is None
+
+
+async def test_a_loaded_entry_whose_entities_survive_its_unload_blocks_the_swap(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, edit_code
+) -> None:
+    """HA swallows an entity's removal error: success with entities left must not be trusted."""
+    await _two_entries(hass, mock_config_entry, aioclient_mock)
+    old = sys.modules[PACKAGE]
+    edit_code("__init__.py", _FAIL_SECOND)
+    real = hass.config_entries.async_unload_platforms
+
+    async def keep_entities(entry: Any, platforms: Any) -> bool:
+        if entry is mock_config_entry and sys.modules[PACKAGE] is not old:
+            return True  # reports success, removes nothing
+        return await real(entry, platforms)
+
+    with (
+        patch.object(hass.config_entries, "async_unload_platforms", keep_entities),
+        pytest.raises(HomeAssistantError, match="new code is still running"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    assert sys.modules[PACKAGE] is not old
