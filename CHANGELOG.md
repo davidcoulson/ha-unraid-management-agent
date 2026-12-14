@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026.12.14.4] — 2026-12-14
+
+### Fixed
+
+- `reload_code` now sets earlier entries up again when a later entry refuses or fails to unload, and restores the config flow handler when a reload rolls back.
+- A rollback that cannot unload an entry keeps the new code running, sets the running entries up again on it, and refuses further reloads until Home Assistant restarts.
+
 ## [2026.12.1] — 2026-12-13
 
 ### Changed
