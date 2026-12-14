@@ -3400,6 +3400,18 @@ async def test_fields_skip_only_opt_in_listeners(
     assert calls == ["system", "disks", "external"]
 
 
+async def test_power_and_energy_entities_are_not_filtered(
+    mock_listener_coordinator: UnraidDataUpdateCoordinator,
+) -> None:
+    """Fork default filters, but power/energy keep every sample."""
+    plain = UnraidBaseEntity(mock_listener_coordinator, "plain")
+    assert plain.filter_websocket_updates is True
+    for device_class in ("power", "energy"):
+        entity = UnraidBaseEntity(mock_listener_coordinator, device_class)
+        entity._attr_device_class = device_class
+        assert entity.filter_websocket_updates is False
+
+
 async def test_listener_error_is_logged_and_others_still_run(
     mock_listener_coordinator: UnraidDataUpdateCoordinator,
     caplog: pytest.LogCaptureFixture,

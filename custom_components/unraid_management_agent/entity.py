@@ -61,9 +61,15 @@ class UnraidBaseEntity(CoordinatorEntity["UnraidDataUpdateCoordinator"]):
 
     _attr_has_entity_name = True
 
-    # Fork: filter by default (a skipped read is at most one poll stale); opt
-    # out when the callback depends on time or needs every message as a sample.
-    filter_websocket_updates = True
+    @property
+    def filter_websocket_updates(self) -> bool:
+        """
+        Fork: filter by default; a skipped read is at most one poll stale.
+
+        Power and energy entities get every update: built-in energy sensors and
+        Home Assistant's Integral helper use each report as a sample.
+        """
+        return getattr(self, "device_class", None) not in ("power", "energy")
 
     def __init__(
         self,
