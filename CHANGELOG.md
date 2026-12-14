@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026.12.1] — 2026-12-13
+
+### Changed
+
+- Raise Home Assistant 2026.12's `UpdateFailedUnreachable` in `UnraidDataUpdateCoordinator._async_update_data` when the Unraid server is unreachable (`AgentUnavailableError`, connection errors, or timeouts) so unreachable states log at `INFO` level per the `log-when-unavailable` Quality Scale rule, and align minimum/dev Home Assistant targets with `2026.12.x` (#332).
+- Define `ISSUE_KEYS_TO_REDACT` in `diagnostics.py` to redact sensitive fields from persistent repair issue payloads in Home Assistant diagnostics (HA Core 2027.1+ support) (#332).
+- Add Home Assistant Marketplace `categories` (`computers_network.nas_servers`, `computers_network.monitoring`) and `connectivity` (`network`) metadata to `manifest.json` (#332).
+
+### Fixed
+
+- Fix Ruff import-sorting and unused `# noqa` warnings in `script/ha_dev_blog/watch.py` and `script/ha_dev_blog/test_watch.py` so `./script/check` passes cleanly (#332).
+- Convert `gpu_device_keys(items).values()` to a `set` in `presence.py` to satisfy strict `mypy` type checking and ensure O(1) device membership lookups (#332).
+
+## [2026.12.0] — 2026-12-03
+
+### Fixed
+
+- Abort IPv6 zeroconf discoveries with `not_ipv4_address` to prevent duplicate discovery flows on dual-stack networks, and update `unique_id` cleanly when changing host or port during reconfiguration (#308).
+- Compare `DeviceInfo` and `ChildDeviceInfo` dataclass instances directly instead of plain `dict` mappings in device-fallback tests for Home Assistant 2026.12+ compatibility (#312, #313).
+
+## [2026.11.3] — 2026-11-17
+
+### Changed
+
+- Check stale-entity key prefixes in one `str.startswith` call instead of a Python loop. On a large server the loop made about 600,000 prefix checks a minute.
+- Run stale-entity cleanup once per poll instead of after every WebSocket event, which took about 1 s a minute on a large server. While an entity is waiting out its removal grace period, cleanup still runs on every event, so an item that reappears restarts the grace period as before.
+- Skip unrelated WebSocket state writes for hwmon, fan, disk, ZFS pool and GPU sensors whose state comes from the telemetry snapshot. Polls and reconnects continue to notify every listener.
+- Run stale-entity cleanup once per poll instead of after every WebSocket event, which took about 1 s a minute on a large server. While an entity is waiting out its removal grace period, cleanup still runs on every event, so an item that reappears restarts the grace period as before.
+
+### Fixed
+
+- Bound developer-blog issue excerpts and continue processing later posts when an issue cannot be created.
+- Require aggregate CI results and preserve accepted backlog items in stale automation.
+
 ### Fixed
 
 - Keep the guest sensors of a stopped VM that the agent lists no guest entry for; they were removed as stale, and only guests listed with the agent disconnected were kept.

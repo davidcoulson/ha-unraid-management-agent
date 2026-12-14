@@ -1,5 +1,6 @@
 # Unraid Management Agent Home Assistant Integration
 
+<!-- ha-marketplace:exclude-start -->
 <!-- BADGES:START -->
 
 [![Marketplace and HACS](https://img.shields.io/badge/Marketplace%20%7C%20HACS-Default-orange.svg)](https://www.hacs.xyz/docs/marketplace/)
@@ -9,11 +10,16 @@
 [![License](https://img.shields.io/github/license/tinkerologie/ha-unraid-management-agent)](./LICENSE)
 
 <!-- BADGES:END -->
+<!-- ha-marketplace:exclude-end -->
 
 This integration connects Home Assistant to the [Unraid Management Agent](https://github.com/tinkerologie/unraid-management-agent) on your Unraid server.
 Use it to monitor the server, control its resources, and show its data on Home Assistant dashboards.
 
+<!-- ha-marketplace:exclude-start -->
+
 [Install](#installation) · [Connect a server](#configuration) · [Add dashboard cards](#dashboard-cards) · [Troubleshoot](#troubleshooting)
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Requirements
 
@@ -24,26 +30,15 @@ Use it to monitor the server, control its resources, and show its data on Home A
 Open `http://<unraid-ip>:8043/api/v1/health` in a browser. The response must include `"status": "ok"`.
 Use your server address and the agent port.
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Installation
 
-### Install with HACS
+### Marketplace (Recommended)
 
 [![Open this integration in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=tinkerologie&repository=ha-unraid-management-agent&category=integration)
 
-Use the button to open the repository in the Home Assistant Community Store (HACS). Use HACS 2.0.1 or a subsequent version.
-Select **Download**. Then restart Home Assistant.
-
-If you cannot find the integration, add it as a custom repository. [HACS custom repository instructions](https://www.hacs.xyz/docs/faq/custom_repositories/)
-
-1. Open **HACS** in Home Assistant.
-2. Open the three-dot menu.
-3. Select **Custom repositories**.
-4. Put `https://github.com/tinkerologie/ha-unraid-management-agent` in the repository field.
-5. Select **Integration** as the category.
-6. Select **Add**.
-7. Find **Unraid Management Agent** in HACS.
-8. Select **Download**.
-9. Restart Home Assistant.
+Use the button to open the repository in the Home Assistant Marketplace.
 
 ### Install manually
 
@@ -66,6 +61,8 @@ gh release verify-asset "$tag" unraid_management_agent.zip --repo tinkerologie/h
 ```
 
 HACS uses the ZIP file with this name. An older release without the ZIP can fail to install.
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration
 
@@ -394,6 +391,8 @@ automation:
 2. Check the card type against the [card table](#select-an-individual-card).
 3. Reload the browser page without the cache.
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Development
 
 The coordinator reads the agent API and receives WebSocket events.
@@ -410,6 +409,8 @@ Run the commands from the repository root.
 
 The first command formats and checks the code. The second runs the tests. The third starts a local Home Assistant instance.
 See [Contributing](CONTRIBUTING.md) for setup instructions and contribution requirements.
+
+<!-- ha-marketplace:exclude-end -->
 
 ## License
 

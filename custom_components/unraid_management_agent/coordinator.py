@@ -4,19 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
+import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import (
+    DataUpdateCoordinator,
+    UpdateFailed,
+    UpdateFailedUnreachable,
+)
 from homeassistant.util import dt as dt_util
 
 from .api import UnraidClient
 from .api.events import WebSocketEvent, parse_event
-from .api.exceptions import UnraidAuthenticationError
+from .api.exceptions import UnraidAuthenticationError, UnraidConnectionError
 from .api.websocket import UnraidWebSocketClient
 from .collection import collection_mode as agent_collection_mode
 from .collection import subscription_topics
@@ -40,6 +47,7 @@ from .const import (
     DOMAIN,
     UPDATE_INTERVAL,
 )
+from .entity import UnraidBaseEntity
 from .telemetry import EventOutcome, UnraidTelemetryReconciler
 from .telemetry import UnraidData as UnraidData  # noqa: PLC0414 - compatibility export
 from .telemetry.reconciler import AgentUnavailableError
@@ -131,8 +139,7 @@ class UnraidDataUpdateCoordinator(DataUpdateCoordinator[UnraidData]):
         self._previous_uptime_seconds: int | None = None
         self._last_reboot_detected_at: datetime | None = None
         self._telemetry = UnraidTelemetryReconciler(client)
-        # Listener ID -> UnraidData fields it has read (async_update_listeners)
-        self._listener_fields: dict[int, set[str]] = {}
+        self._websocket_update_fields: set[str] | None = None
 
         super().__init__(
             hass,
@@ -438,7 +445,7 @@ class UnraidDataUpdateCoordinator(DataUpdateCoordinator[UnraidData]):
                 )
                 self._unavailable_logged = True
             self._record_failed_update()
-            raise UpdateFailed(
+            raise UpdateFailedUnreachable(
                 translation_domain=DOMAIN,
                 translation_key="api_error",
             ) from err
@@ -448,7 +455,20 @@ class UnraidDataUpdateCoordinator(DataUpdateCoordinator[UnraidData]):
                 translation_domain=DOMAIN,
                 translation_key="auth_failed",
             ) from err
-
+        except (
+            UnraidConnectionError,
+            TimeoutError,
+            aiohttp.ClientError,
+            OSError,
+        ) as err:
+            if not self._unavailable_logged:
+                _LOGGER.warning("Unraid server is unreachable: %s", err)
+                self._unavailable_logged = True
+            self._record_failed_update()
+            raise UpdateFailedUnreachable(
+                translation_domain=DOMAIN,
+                translation_key="api_error",
+            ) from err
         except Exception as err:
             # Log unavailable only once
             if not self._unavailable_logged:
@@ -486,36 +506,37 @@ class UnraidDataUpdateCoordinator(DataUpdateCoordinator[UnraidData]):
                 self.hass.async_create_task(self.async_request_refresh())
 
     @callback
-    def async_update_listeners(self, fields: set[str] | None = None) -> None:
-        """
-        Update listeners; with fields, only those that read one of them.
+    def async_add_listener(
+        self, update_callback: Callable[[], None], context: Any = None
+    ) -> Callable[[], None]:
+        """Track telemetry dependencies for listeners that opt into filtering."""
+        entity = getattr(update_callback, "__self__", None)
+        if (
+            not isinstance(entity, UnraidBaseEntity)
+            or not entity.filter_websocket_updates
+        ):
+            return super().async_add_listener(update_callback, context)
 
-        Each run records which UnraidData fields the listener read, and the
-        set only grows. A WebSocket event changes one or two fields, so the
-        hundreds of entities that never read them are skipped. Everything else
-        (a poll, a reconnect) passes no fields and updates every listener, so
-        a read missed here is at most one poll interval stale.
-        """
-        if fields is None:
-            self._listener_fields = {
-                listener_id: read
-                for listener_id, read in self._listener_fields.items()
-                if listener_id in self._listeners
-            }
-        for listener_id, (update_callback, _) in list(self._listeners.items()):
-            read = self._listener_fields.get(listener_id)
-            if fields is not None and read is not None and read.isdisjoint(fields):
-                continue
-            try:
-                read = call_recording_reads(update_callback)
-            except Exception:
-                self.logger.exception(
-                    "Unexpected error updating listener %s for %s",
-                    id(update_callback),
-                    self.name,
-                )
-                continue
-            self._listener_fields.setdefault(listener_id, set()).update(read)
+        reads: set[str] = set()
+
+        @callback
+        def _update_if_relevant() -> None:
+            fields = self._websocket_update_fields
+            if fields is not None and reads and reads.isdisjoint(fields):
+                return
+            reads.update(call_recording_reads(update_callback))
+
+        return super().async_add_listener(_update_if_relevant, context)
+
+    @callback
+    def async_update_listeners(self, fields: set[str] | None = None) -> None:
+        """Notify listeners, limiting opt-in listeners for WebSocket updates."""
+        previous = self._websocket_update_fields
+        self._websocket_update_fields = fields
+        try:
+            super().async_update_listeners()
+        finally:
+            self._websocket_update_fields = previous
 
     def _handle_raw_message(self, data: dict) -> None:
         """Handle raw WebSocket message and parse to typed event."""

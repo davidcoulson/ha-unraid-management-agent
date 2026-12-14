@@ -11,8 +11,11 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.unraid_management_agent.api.events import VMListUpdateEvent
+from custom_components.unraid_management_agent.api.models import VMInfo
 from custom_components.unraid_management_agent.cleanup import (
     STALE_REMOVAL_GRACE,
+    _is_dynamic_key,
     _unavailable_data_prefixes,
     async_cleanup_stale_entities,
     async_prune_seen_names,
@@ -50,6 +53,23 @@ def _register_entity(
 
 
 # ── _unavailable_data_prefixes ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("vm_ubuntu_server", True),
+        ("vmguest_windows_memory", True),
+        ("container_app", True),
+        ("network_service_smb", True),
+        ("fan", False),
+        ("array_usage", False),
+        ("not_disk_1", False),
+    ],
+)
+def test_dynamic_key_matches_only_at_start(key: str, expected: bool) -> None:
+    """Classify dynamic registry keys using their whole leading prefix."""
+    assert _is_dynamic_key(key) is expected
 
 
 def test_unavailable_prefixes_all_none() -> None:
@@ -349,3 +369,31 @@ async def test_cleanup_runs_once_per_poll_not_per_websocket_event(
         coordinator.stale_entity_candidates["test_entry_id_vm_gone"] = dt_util.utcnow()
         coordinator.async_update_listeners()
         assert cleanup.call_count == 3
+
+
+@pytest.mark.usefixtures("mock_unraid_websocket_client_class")
+async def test_cleanup_waits_for_poll_and_tracks_reappearance_on_push(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_async_unraid_client: MagicMock,
+) -> None:
+    """Start the removal grace on a poll and clear it on a reappearance push."""
+    vm = VMInfo(id="cleanup-test", name="Cleanup Test", state="running")
+    mock_async_unraid_client.list_vms.return_value = [vm]
+    await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = mock_config_entry.runtime_data.coordinator
+    entity = _register_entity(hass, mock_config_entry, "switch", "vm_cleanup_test")
+    await coordinator.async_refresh()  # clean the initial inventory
+    assert entity.unique_id not in coordinator.stale_entity_candidates
+
+    coordinator._handle_websocket_event(VMListUpdateEvent(data=[]))
+    assert entity.unique_id not in coordinator.stale_entity_candidates
+
+    mock_async_unraid_client.list_vms.return_value = []
+    await coordinator.async_refresh()
+    assert entity.unique_id in coordinator.stale_entity_candidates
+
+    coordinator._handle_websocket_event(VMListUpdateEvent(data=[vm]))
+    assert entity.unique_id not in coordinator.stale_entity_candidates
+    assert er.async_get(hass).async_get(entity.entity_id) is not None

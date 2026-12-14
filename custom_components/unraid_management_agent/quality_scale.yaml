@@ -85,7 +85,7 @@ rules:
     comment: "@ruaan-deysel in manifest.json codeowners"
   log-when-unavailable:
     status: done
-    comment: Logs unavailability once with recovery message
+    comment: Logs unavailability once with recovery message and raises UpdateFailedUnreachable (HA 2026.12+) for unreachable servers
   parallel-updates:
     status: done
     comment: PARALLEL_UPDATES = 0 in all platform files
@@ -109,7 +109,7 @@ rules:
     comment: All entities grouped under single Unraid device with proper DeviceInfo
   diagnostics:
     status: done
-    comment: diagnostics.py with redacted config and coordinator data
+    comment: diagnostics.py with redacted config, coordinator data, and ISSUE_KEYS_TO_REDACT for repair issues
   discovery:
     status: done
     comment: >
@@ -194,9 +194,9 @@ rules:
       types (containers, VMs, disks, fans, GPUs, network interfaces, shares,
       ZFS pools, remote shares, unassigned devices, user scripts, hwmon
       temperature channels, system services, plugin and container update
-      entities, agent alert rules) on every successful coordinator update via an
-      async_add_listener callback registered in async_setup_entry. Guards on
-      last_update_success prevent false removal during transient server outages.
+      entities, agent alert rules) after successful polls and on updates while
+      a removal candidate is pending. Guards on last_update_success prevent
+      false removal during transient server outages.
       VM and container devices left without entities are removed, and
       async_remove_config_entry_device lets users delete a device whose VM or
       container is gone. Storage controller and enclosure entities are deliberately

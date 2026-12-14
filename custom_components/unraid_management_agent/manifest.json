@@ -2,8 +2,13 @@
   "domain": "unraid_management_agent",
   "name": "Unraid Management Agent",
   "after_dependencies": ["http", "frontend", "lovelace"],
+  "categories": [
+    "computers_network.nas_servers",
+    "computers_network.monitoring"
+  ],
   "codeowners": ["@ruaan-deysel"],
   "config_flow": true,
+  "connectivity": ["network"],
   "dependencies": [],
   "documentation": "https://github.com/tinkerologie/ha-unraid-management-agent",
   "integration_type": "device",
@@ -11,6 +16,6 @@
   "issue_tracker": "https://github.com/tinkerologie/ha-unraid-management-agent/issues",
   "loggers": ["custom_components.unraid_management_agent"],
   "requirements": ["pydantic>=2.12.2,<3.0.0", "websockets>=15.0.1,<18.0.0"],
-  "version": "2026.11.29.2",
+  "version": "2026.12.14.1",
   "zeroconf": ["_unraid-mgmt-agent._tcp.local."]
 }

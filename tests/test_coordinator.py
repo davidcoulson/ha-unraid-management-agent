@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.const import CONF_HOST, CONF_PORT
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.update_coordinator import UpdateFailed
+from homeassistant.helpers.update_coordinator import (
+    UpdateFailed,
+    UpdateFailedUnreachable,
+)
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.unraid_management_agent import (
@@ -36,6 +38,9 @@ from custom_components.unraid_management_agent.api.events import (
     ZFSPoolUpdateEvent,
     ZFSSnapshotUpdateEvent,
 )
+from custom_components.unraid_management_agent.api.exceptions import (
+    UnraidConnectionError,
+)
 from custom_components.unraid_management_agent.api.models import (
     NotificationCounts,
     NotificationOverview,
@@ -50,8 +55,10 @@ from custom_components.unraid_management_agent.const import DOMAIN
 from custom_components.unraid_management_agent.coordinator import (
     UnraidData,
 )
+from custom_components.unraid_management_agent.entity import UnraidBaseEntity
 from custom_components.unraid_management_agent.telemetry.reconciler import (
     PARITY_HISTORY_INTERVAL,
+    AgentUnavailableError,
 )
 from custom_components.unraid_management_agent.telemetry.state import (
     call_recording_reads,
@@ -2715,7 +2722,9 @@ class TestCoordinatorAPIErrorHandling:
     @pytest.mark.asyncio
     async def test_api_error_logs_warning_once(self, coordinator) -> None:
         """Test an unexpected error during the update logs a warning once."""
-        from homeassistant.helpers.update_coordinator import UpdateFailed
+        from homeassistant.helpers.update_coordinator import (
+            UpdateFailed,
+        )
 
         # Setup valid API responses
         coordinator.client.get_system_info = AsyncMock(
@@ -3333,103 +3342,118 @@ class TestCoordinatorPollCadence:
         coordinator.client.list_zfs_snapshots.assert_not_called()
 
 
-class TestCoordinatorListenerFields:
-    """WebSocket events wake only the listeners that read a changed field."""
+class _SnapshotReader(UnraidBaseEntity):
+    """Exercise the same callback registration as opt-in sensors."""
 
-    @pytest.fixture
-    def coordinator(self, hass: HomeAssistant) -> UnraidDataUpdateCoordinator:
-        """Create a coordinator with empty data."""
-        coordinator = UnraidDataUpdateCoordinator(
-            hass,
-            entry=_create_mock_entry(hass),
-            client=MagicMock(host="192.168.1.100", port=8043),
-            enable_websocket=True,
-        )
-        coordinator.data = UnraidData()
-        return coordinator
+    filter_websocket_updates = True
 
-    @staticmethod
-    def _reader(
-        coordinator: UnraidDataUpdateCoordinator, name: str, calls: list[str]
-    ) -> Callable[[], None]:
-        def listener() -> None:
-            calls.append(name)
-            getattr(coordinator.data, name)
-
-        return listener
-
-    async def test_fields_skip_listeners_that_never_read_them(
-        self, coordinator
+    def __init__(
+        self,
+        coordinator: UnraidDataUpdateCoordinator,
+        field: str,
+        calls: list[str],
     ) -> None:
-        """Fields call new listeners and readers of those fields only."""
-        calls: list[str] = []
-        coordinator.async_add_listener(self._reader(coordinator, "system", calls))
-        coordinator.async_add_listener(self._reader(coordinator, "disks", calls))
+        super().__init__(coordinator, field)
+        self._field = field
+        self._calls = calls
 
-        coordinator.async_update_listeners({"disks"})  # unseen listeners all run
-        assert calls == ["system", "disks"]
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        getattr(self.coordinator.data, self._field)
+        self._calls.append(self._field)
 
-        calls.clear()
-        coordinator.async_update_listeners({"disks", "array"})
-        assert calls == ["disks"]
 
-        calls.clear()
-        coordinator.async_update_listeners()
-        assert calls == ["system", "disks"]
+@pytest.fixture
+def mock_listener_coordinator(hass: HomeAssistant) -> UnraidDataUpdateCoordinator:
+    """Create a coordinator with empty data for listener dispatch tests."""
+    coordinator = UnraidDataUpdateCoordinator(
+        hass,
+        entry=_create_mock_entry(hass),
+        client=MagicMock(host="192.168.1.100", port=8043),
+        enable_websocket=True,
+    )
+    coordinator.data = UnraidData()
+    return coordinator
 
-    async def test_listener_error_is_logged_and_others_still_run(
-        self, coordinator, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A failing listener does not stop the others."""
-        calls: list[str] = []
 
-        def broken() -> None:
-            raise RuntimeError
+async def test_fields_skip_only_opt_in_listeners(
+    mock_listener_coordinator: UnraidDataUpdateCoordinator,
+) -> None:
+    """Unknown and external-state listeners run; learned opt-ins may skip."""
+    coordinator = mock_listener_coordinator
+    calls: list[str] = []
+    system = _SnapshotReader(coordinator, "system", calls)
+    disks = _SnapshotReader(coordinator, "disks", calls)
+    coordinator.async_add_listener(system._handle_coordinator_update)
+    coordinator.async_add_listener(disks._handle_coordinator_update)
+    coordinator.async_add_listener(lambda: calls.append("external"))
 
-        coordinator.async_add_listener(broken)
-        coordinator.async_add_listener(lambda: calls.append("ok"))
-        coordinator.async_update_listeners()
-        assert calls == ["ok"]
-        assert "Unexpected error updating listener" in caplog.text
+    coordinator.async_update_listeners({"disks"})
+    assert calls == ["system", "disks", "external"]
 
-    async def test_removed_listener_fields_are_dropped(self, coordinator) -> None:
-        """A full update forgets the fields of removed listeners."""
-        remove = coordinator.async_add_listener(lambda: coordinator.data.system)
-        coordinator.async_update_listeners()
-        assert len(coordinator._listener_fields) == 1
-        remove()
-        coordinator.async_update_listeners()
-        assert coordinator._listener_fields == {}
+    calls.clear()
+    coordinator.async_update_listeners({"disks", "array"})
+    assert calls == ["disks", "external"]
 
-    async def test_websocket_event_wakes_readers_of_every_field_it_writes(
-        self, coordinator
-    ) -> None:
-        """A VM list event writes vms and vm_guest, so it wakes guest readers."""
-        calls: list[str] = []
-        for name in ("system", "vm_guest"):
-            coordinator.async_add_listener(self._reader(coordinator, name, calls))
-        coordinator.async_update_listeners()
-        calls.clear()
+    calls.clear()
+    coordinator.async_update_listeners()
+    assert calls == ["system", "disks", "external"]
 
-        coordinator._handle_websocket_event(VMListUpdateEvent(data=[]))
-        assert calls == ["vm_guest"]
 
-        calls.clear()
-        coordinator._handle_websocket_event(SystemUpdateEvent(data=SystemInfo()))
-        assert calls == ["system"]
+async def test_listener_error_is_logged_and_others_still_run(
+    mock_listener_coordinator: UnraidDataUpdateCoordinator,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failing listener does not stop the others."""
+    calls: list[str] = []
 
-    async def test_event_during_poll_wakes_only_readers(self, coordinator) -> None:
-        """The reconciler's copy of the snapshot during a poll is not a write."""
-        calls: list[str] = []
-        for name in ("system", "vm_guest"):
-            coordinator.async_add_listener(self._reader(coordinator, name, calls))
-        coordinator.async_update_listeners()
-        calls.clear()
+    def broken() -> None:
+        raise RuntimeError
 
-        coordinator._telemetry._journal = []  # a poll is in flight
-        coordinator._handle_websocket_event(VMListUpdateEvent(data=[]))
-        assert calls == ["vm_guest"]
-        assert len(coordinator._telemetry._journal) == 1
+    mock_listener_coordinator.async_add_listener(broken)
+    mock_listener_coordinator.async_add_listener(lambda: calls.append("ok"))
+    mock_listener_coordinator.async_update_listeners()
+    assert calls == ["ok"]
+    assert "Unexpected error updating listener" in caplog.text
+
+
+async def test_removed_listener_does_not_receive_updates(
+    mock_listener_coordinator: UnraidDataUpdateCoordinator,
+) -> None:
+    """Unsubscribing removes the wrapper along with its recorded fields."""
+    coordinator = mock_listener_coordinator
+    calls: list[str] = []
+    system = _SnapshotReader(coordinator, "system", calls)
+    remove = coordinator.async_add_listener(system._handle_coordinator_update)
+    coordinator.async_update_listeners()
+    assert calls == ["system"]
+    remove()
+    calls.clear()
+    coordinator.async_update_listeners({"system"})
+    assert not calls
+
+
+@pytest.mark.parametrize("poll_in_flight", [False, True])
+async def test_websocket_dispatch_uses_live_writes(
+    mock_listener_coordinator: UnraidDataUpdateCoordinator, poll_in_flight: bool
+) -> None:
+    """Wake readers of both VM fields even when the poll journals a copy."""
+    coordinator = mock_listener_coordinator
+    calls: list[str] = []
+    for field in ("system", "vms", "vm_guest"):
+        reader = _SnapshotReader(coordinator, field, calls)
+        coordinator.async_add_listener(reader._handle_coordinator_update)
+    coordinator.async_update_listeners()
+    calls.clear()
+
+    if poll_in_flight:
+        coordinator._telemetry._journal = []
+    coordinator._handle_websocket_event(VMListUpdateEvent(data=[]))
+    assert calls == ["vms", "vm_guest"]
+
+    calls.clear()
+    coordinator._handle_websocket_event(SystemUpdateEvent(data=SystemInfo()))
+    assert calls == ["system"]
 
 
 def test_recording_reads_nests_and_writes_return_the_result() -> None:
@@ -3449,3 +3473,47 @@ def test_recording_reads_nests_and_writes_return_the_result() -> None:
     assert call_recording_writes(data, write) == ("done", {"array"})
     # Writes to other instances, such as copies, are not recorded
     assert call_recording_writes(UnraidData(), write) == ("done", set())
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [
+        AgentUnavailableError("core endpoints unavailable"),
+        UnraidConnectionError("connection refused"),
+        TimeoutError("timed out"),
+    ],
+)
+async def test_coordinator_raises_update_failed_unreachable_on_connectivity_errors(
+    hass: HomeAssistant,
+    mock_config_entry,
+    mock_async_unraid_client: MagicMock,
+    raised: Exception,
+) -> None:
+    """Coordinator raises UpdateFailedUnreachable for unreachable/timeout errors."""
+    coordinator = UnraidDataUpdateCoordinator(
+        hass, mock_config_entry, mock_async_unraid_client, enable_websocket=False
+    )
+    coordinator._telemetry.refresh = AsyncMock(side_effect=raised)
+
+    with pytest.raises(UpdateFailedUnreachable):
+        await coordinator._async_update_data()
+
+    assert coordinator._unavailable_logged is True
+    assert coordinator.consecutive_failed_updates == 1
+
+
+async def test_coordinator_raises_plain_update_failed_on_unexpected_errors(
+    hass: HomeAssistant,
+    mock_config_entry,
+    mock_async_unraid_client: MagicMock,
+) -> None:
+    """Non-connectivity errors raise UpdateFailed rather than UpdateFailedUnreachable."""
+    coordinator = UnraidDataUpdateCoordinator(
+        hass, mock_config_entry, mock_async_unraid_client, enable_websocket=False
+    )
+    coordinator._telemetry.refresh = AsyncMock(side_effect=RuntimeError("boom"))
+
+    with pytest.raises(UpdateFailed) as exc_info:
+        await coordinator._async_update_data()
+
+    assert type(exc_info.value) is UpdateFailed
