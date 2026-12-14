@@ -1274,15 +1274,20 @@ def _register_reload_code(hass: HomeAssistant) -> None:
             DOMAIN, include_ignore=False, include_disabled=False
         )
         unloaded = []
-        for entry in entries:
-            if not await hass.config_entries.async_unload(entry.entry_id):
-                # The old code is still in place: set the ones already unloaded up again.
-                for done in unloaded:
+        try:
+            for entry in entries:
+                if not await hass.config_entries.async_unload(entry.entry_id):
+                    raise HomeAssistantError(
+                        f"{DOMAIN} did not unload; restart Home Assistant instead"
+                    )
+                unloaded.append(entry)
+        except Exception:
+            # Refused or raised (e.g. FAILED_UNLOAD): the old code is still in place, so
+            # set the entries already unloaded up again, each one even if another fails.
+            for done in unloaded:
+                with contextlib.suppress(Exception):
                     await hass.config_entries.async_setup(done.entry_id)
-                raise HomeAssistantError(
-                    f"{DOMAIN} did not unload; restart Home Assistant instead"
-                )
-            unloaded.append(entry)
+            raise
         _stop_repair_listener(hass)  # the fresh module registers its own
         previous = _forget_code(hass, __name__, DOMAIN)
         old_flow = config_entries.HANDLERS.get(DOMAIN)

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 import pytest
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryState, OperationNotAllowed
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
@@ -899,8 +899,9 @@ async def test_an_import_error_puts_the_previous_code_back(
     assert mock_config_entry.state is ConfigEntryState.LOADED
 
 
+@pytest.mark.parametrize("failure", [False, config_entries.OperationNotAllowed("x")])
 async def test_a_refused_unload_sets_the_earlier_entries_up_again(
-    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, failure
 ) -> None:
     """If the second entry will not unload, the first is set up again, not left unloaded."""
     from pytest_homeassistant.common import MockConfigEntry
@@ -924,12 +925,16 @@ async def test_a_refused_unload_sets_the_earlier_entries_up_again(
 
     async def unload(entry_id: str, *args: Any, **kwargs: Any) -> bool:
         if entry_id == second.entry_id:
-            return False
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
         return await real_unload(entry_id, *args, **kwargs)
 
     with (
         patch.object(hass.config_entries, "async_unload", unload),
-        pytest.raises(HomeAssistantError, match="did not unload"),
+        pytest.raises(
+            OperationNotAllowed if failure else HomeAssistantError,
+        ),
     ):
         await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
     await hass.async_block_till_done()
