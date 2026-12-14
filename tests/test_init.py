@@ -940,6 +940,10 @@ async def test_a_refused_unload_sets_the_earlier_entries_up_again(
     assert mock_config_entry.state is ConfigEntryState.LOADED
     assert second.state is ConfigEntryState.LOADED
     assert sys.modules[PACKAGE] is old
+    with pytest.raises(HomeAssistantError, match="last rollback left"):
+        await hass.services.async_call(
+            DOMAIN, "reload_code", {}, blocking=True
+        )  # latched
 
 
 async def test_a_refused_unload_reports_entries_that_stay_down(
@@ -1094,13 +1098,24 @@ async def test_a_refused_unload_in_the_rollback_keeps_the_new_code(
     assert sys.modules[PACKAGE] is new
 
 
+# Fails after the platforms are up, so there is something to clean up
+_FAIL_SECOND_LATE = (
+    "\n\n_real_setup_entry = async_setup_entry\n\n\n"
+    "async def async_setup_entry(hass, entry):\n"
+    "    ok = await _real_setup_entry(hass, entry)\n"
+    "    if entry.title == 'Second':\n"
+    "        raise RuntimeError('boom')\n"
+    "    return ok\n"
+)
+
+
 async def test_failed_platform_cleanup_in_the_rollback_keeps_the_new_code(
     hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, edit_code
 ) -> None:
     """A platform of the failed entry that will not unload blocks the module swap."""
     second = await _two_entries(hass, mock_config_entry, aioclient_mock)
     old = sys.modules[PACKAGE]
-    edit_code("__init__.py", _FAIL_SECOND)
+    edit_code("__init__.py", _FAIL_SECOND_LATE)
     real = hass.config_entries.async_forward_entry_unload
 
     async def forward_unload(entry: Any, platform: str) -> bool:
@@ -1120,3 +1135,168 @@ async def test_failed_platform_cleanup_in_the_rollback_keeps_the_new_code(
     assert sys.modules[PACKAGE] is not old
     # Once for the new code's failed setup; the fallback does not set it up again.
     assert [c.args[0] for c in setup.call_args_list].count(second.entry_id) == 1
+
+
+async def test_entries_with_the_same_title_are_told_apart(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, edit_code
+) -> None:
+    """Only the entry whose platform cleanup failed is held back; its namesake comes back."""
+    second = await _two_entries(hass, mock_config_entry, aioclient_mock)
+    hass.config_entries.async_update_entry(second, title=mock_config_entry.title)
+    old = sys.modules[PACKAGE]
+    edit_code(
+        "__init__.py",
+        _FAIL_SECOND_LATE.replace(
+            "entry.title == 'Second'", "entry.entry_id == 'second_entry_id'"
+        ),
+    )
+    real = hass.config_entries.async_forward_entry_unload
+
+    async def forward_unload(entry: Any, platform: str) -> bool:
+        if entry is second and sys.modules[PACKAGE] is not old:
+            return False
+        return await real(entry, platform)
+
+    with (
+        patch.object(hass.config_entries, "async_forward_entry_unload", forward_unload),
+        pytest.raises(HomeAssistantError, match="new code is still running") as raised,
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+
+    assert "did not set up again" not in str(raised.value)
+    assert (
+        mock_config_entry.state is ConfigEntryState.LOADED
+    )  # same title, set up again
+
+
+async def test_a_setup_that_raises_after_the_swap_rolls_back(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+) -> None:
+    """If setting an entry up raises, the old code is restored and every entry comes back."""
+    second = await _two_entries(hass, mock_config_entry, aioclient_mock)
+    old = sys.modules[PACKAGE]
+    real_setup = hass.config_entries.async_setup
+
+    async def setup(entry_id: str) -> bool:
+        if entry_id == second.entry_id and sys.modules[PACKAGE] is not old:
+            msg = "boom"
+            raise RuntimeError(msg)
+        return await real_setup(entry_id)
+
+    with (
+        patch.object(hass.config_entries, "async_setup", setup),
+        pytest.raises(HomeAssistantError, match="previous code is running again"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    await hass.async_block_till_done()
+
+    assert sys.modules[PACKAGE] is old
+    assert mock_config_entry.state is ConfigEntryState.LOADED
+    assert second.state is ConfigEntryState.LOADED
+
+
+async def test_an_entry_removed_during_the_reload_is_skipped(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+) -> None:
+    """An entry that is gone when its turn comes is not set up, and the reload still works."""
+    second = await _two_entries(hass, mock_config_entry, aioclient_mock)
+    old = sys.modules[PACKAGE]
+    real_setup = hass.config_entries.async_setup
+
+    async def setup(entry_id: str) -> bool:
+        ok = await real_setup(entry_id)
+        if entry_id == mock_config_entry.entry_id and sys.modules[PACKAGE] is not old:
+            await hass.config_entries.async_remove(second.entry_id)
+        return ok
+
+    with patch.object(hass.config_entries, "async_setup", setup):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    await hass.async_block_till_done()
+
+    assert sys.modules[PACKAGE] is not old
+    assert mock_config_entry.state is ConfigEntryState.LOADED
+    assert hass.config_entries.async_get_entry(second.entry_id) is None
+
+
+async def test_a_loaded_entry_whose_entities_survive_its_unload_blocks_the_swap(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, edit_code
+) -> None:
+    """HA swallows an entity's removal error: success with entities left must not be trusted."""
+    await _two_entries(hass, mock_config_entry, aioclient_mock)
+    old = sys.modules[PACKAGE]
+    edit_code("__init__.py", _FAIL_SECOND)
+    real = hass.config_entries.async_unload_platforms
+
+    async def keep_entities(entry: Any, platforms: Any) -> bool:
+        if entry is mock_config_entry and sys.modules[PACKAGE] is not old:
+            return True  # reports success, removes nothing
+        return await real(entry, platforms)
+
+    with (
+        patch.object(hass.config_entries, "async_unload_platforms", keep_entities),
+        pytest.raises(HomeAssistantError, match="new code is still running"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    assert sys.modules[PACKAGE] is not old
+
+
+async def test_entities_left_by_the_first_unload_stop_the_reload(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+) -> None:
+    """An unload that reports success but leaves entities must not let the modules be swapped."""
+    second = await _two_entries(hass, mock_config_entry, aioclient_mock)
+    old = sys.modules[PACKAGE]
+    real = hass.config_entries.async_unload_platforms
+
+    async def keep_entities(entry: Any, platforms: Any) -> bool:
+        return True if entry is second else await real(entry, platforms)
+
+    with (
+        patch.object(hass.config_entries, "async_unload_platforms", keep_entities),
+        pytest.raises(HomeAssistantError, match="left entities behind"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    assert sys.modules[PACKAGE] is old
+    assert (
+        mock_config_entry.state is ConfigEntryState.LOADED
+    )  # the earlier entry came back
+
+
+async def test_an_entry_added_during_the_reload_is_rolled_back_too(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, edit_code
+) -> None:
+    """A server added while the new code runs is unloaded and set up again on the old code."""
+    from pytest_homeassistant.common import MockConfigEntry
+
+    from tests.conftest import MOCK_CONFIG, MOCK_OPTIONS
+
+    second = await _two_entries(hass, mock_config_entry, aioclient_mock)
+    old = sys.modules[PACKAGE]
+    edit_code("__init__.py", _FAIL_SECOND)
+    added = MockConfigEntry(
+        domain=DOMAIN,
+        title="Added",
+        data=MOCK_CONFIG,
+        options={**MOCK_OPTIONS, "enable_websocket": False},
+        unique_id="added",
+        entry_id="added_entry_id",
+    )
+    real_setup = hass.config_entries.async_setup
+
+    async def setup(entry_id: str) -> bool:
+        if entry_id == second.entry_id and sys.modules[PACKAGE] is not old:
+            # The user adds a server (set up on the new code) just before this one fails
+            added.add_to_hass(hass)
+            await real_setup(added.entry_id)
+        return await real_setup(entry_id)
+
+    with (
+        patch.object(hass.config_entries, "async_setup", setup),
+        pytest.raises(HomeAssistantError, match="previous code is running again"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    await hass.async_block_till_done()
+
+    assert sys.modules[PACKAGE] is old
+    assert added.state is ConfigEntryState.LOADED
+    assert type(added.runtime_data.coordinator) is old.UnraidDataUpdateCoordinator
