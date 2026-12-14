@@ -35,6 +35,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import BASE_PRELOAD_PLATFORMS
@@ -1217,6 +1218,8 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         )  # a retry finishes itself
         down = []
         for entry in entries:
+            if hass.config_entries.async_get_entry(entry.entry_id) is None:
+                continue  # removed meanwhile: nothing to set up
             with contextlib.suppress(Exception):  # the state says what happened
                 await hass.config_entries.async_setup(entry.entry_id)
             if entry.state not in ok:
@@ -1230,13 +1233,15 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         entries: list, previous: list, old_flow: Any = None
     ) -> None:
         """Put the code that ran before back and set the entries up on it."""
-        platforms = getattr(sys.modules.get(__name__), "PLATFORMS", ())
+        entries = [  # one that was removed meanwhile is gone
+            e for e in entries if hass.config_entries.async_get_entry(e.entry_id)
+        ]
         # A retrying entry is cancelled and reset by its unload, so it needs setting up again.
         running = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)
-        was_running = [e for e in entries if e.state in running]
+        was_running = {e.entry_id for e in entries if e.state in running}
         unloaded: list = []
-        stuck: list[str] = []
-        stuck_platforms: list[str] = []
+        stuck: dict[str, str] = {}  # entry_id -> title: still running the new code
+        cleanup_failed: set[str] = set()  # entry_ids whose platforms may outlive a swap
         for entry in entries:  # every entry, even after one that will not unload
             if entry.state in (
                 ConfigEntryState.SETUP_ERROR,
@@ -1244,17 +1249,21 @@ def _register_reload_code(hass: HomeAssistant) -> None:
             ):
                 # HA never unloads a failed setup, but the new code may have set platforms
                 # up before it failed: their entities would outlive the rollback.
-                for platform in platforms:
+                for platform in [
+                    p
+                    for p in async_get_platforms(hass, DOMAIN)
+                    if p.config_entry is entry
+                ]:
                     try:
                         cleaned = await hass.config_entries.async_forward_entry_unload(
-                            entry, platform
+                            entry, platform.domain
                         )
-                    except ValueError:  # platform never set up
-                        continue
                     except Exception:
                         cleaned = False
-                    if not cleaned:
-                        stuck_platforms.append(entry.title)
+                    # Older HA reports a platform that never loaded (it still lists it) as a
+                    # failed unload: only one with entities left is a failure.
+                    if not cleaned and platform.entities:
+                        cleanup_failed.add(entry.entry_id)
             try:
                 ok = await hass.config_entries.async_unload(entry.entry_id)
             except Exception:  # e.g. OperationNotAllowed for FAILED_UNLOAD
@@ -1262,10 +1271,10 @@ def _register_reload_code(hass: HomeAssistant) -> None:
             if ok:
                 unloaded.append(entry)
             else:
-                stuck.append(entry.title)
-        stuck += [
-            t for t in stuck_platforms if t not in stuck
-        ]  # entities may outlive a swap
+                stuck[entry.entry_id] = entry.title
+        for entry in entries:  # entities may outlive a swap
+            if entry.entry_id in cleanup_failed:
+                stuck[entry.entry_id] = entry.title
         if stuck:
             hass.data[_BLOCKED] = True  # a second call would swap modules under it
             # The new code is still partly running, so swapping modules under it is unsafe.
@@ -1274,7 +1283,7 @@ def _register_reload_code(hass: HomeAssistant) -> None:
                 [
                     e
                     for e in unloaded
-                    if e in was_running and e.title not in stuck_platforms
+                    if e.entry_id in was_running and e.entry_id not in stuck
                 ]
             )
             # The entry setups ran the new async_setup/async_register: put the guard back.
@@ -1283,9 +1292,9 @@ def _register_reload_code(hass: HomeAssistant) -> None:
             )
             note = f"; {down} did not set up again" if down else ""
             raise HomeAssistantError(
-                f"{DOMAIN}'s new code failed and {stuck} did not unload, so the previous "
-                f"code was not put back and the new code is still running{note}; "
-                "restart Home Assistant"
+                f"{DOMAIN}'s new code failed and {list(stuck.values())} did not unload, "
+                f"so the previous code was not put back and the new code is still "
+                f"running{note}; restart Home Assistant"
             )
         # An entry that failed setup is not unloaded, so its listener may still run.
         _stop_repair_listener(hass)
@@ -1352,9 +1361,17 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         _stop_repair_listener(hass)  # the fresh module registers its own
         previous = _forget_code(hass, __name__, DOMAIN)
         old_flow = config_entries.HANDLERS.get(DOMAIN)
+        failed: list[str] = []
         try:
             await hass.async_add_import_executor_job(_import_code, __name__)
             await _async_setup_component()
+            for e in entries:
+                # Looked up again: the entry may have been removed or set up meanwhile.
+                current = hass.config_entries.async_get_entry(e.entry_id)
+                if current is None or current.state is not ConfigEntryState.NOT_LOADED:
+                    continue
+                if not await hass.config_entries.async_setup(e.entry_id):
+                    failed.append(e.title)
         except Exception as err:
             await _async_roll_back(entries, previous, old_flow)
             # This handler stays registered, so the action works again once the code is fixed.
@@ -1362,11 +1379,6 @@ def _register_reload_code(hass: HomeAssistant) -> None:
                 f"{DOMAIN}'s new code did not load ({err}), so the previous code is "
                 f"running again. Fix it and call {DOMAIN}.reload_code again"
             ) from err
-        failed = [
-            e.title
-            for e in entries
-            if not await hass.config_entries.async_setup(e.entry_id)
-        ]
         # A setup error is the new code's fault; a retry (the device is offline) is not.
         if any(e.state is ConfigEntryState.SETUP_ERROR for e in entries):
             await _async_roll_back(entries, previous, old_flow)
