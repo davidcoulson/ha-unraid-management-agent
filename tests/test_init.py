@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -581,13 +582,14 @@ BASE_URL = "http://192.168.1.100:8043/api/v1"
 
 
 @pytest.fixture
-def keep_modules():
+def keep_modules(monkeypatch):
     """Put the originally imported modules back so other tests' patches still hit them."""
+    # A reload that succeeds registers the new flow class for good; undo it for other tests.
+    # A rollback must undo it itself: test_a_late_setup_error... asserts that directly.
+    if old_flow := config_entries.HANDLERS.get(DOMAIN):
+        monkeypatch.setitem(config_entries.HANDLERS, DOMAIN, old_flow)
     saved = {n: m for n, m in sys.modules.items() if n.startswith(PACKAGE)}
-    # reload_code re-imports config_flow, which registers the new flow class
-    old_flow = config_entries.HANDLERS.get(DOMAIN)
     yield
-    config_entries.HANDLERS[DOMAIN] = old_flow
     for name in [n for n in sys.modules if n.startswith(PACKAGE)]:
         del sys.modules[name]
     sys.modules.update(saved)
@@ -897,6 +899,46 @@ async def test_an_import_error_puts_the_previous_code_back(
     assert mock_config_entry.state is ConfigEntryState.LOADED
 
 
+async def test_a_refused_unload_sets_the_earlier_entries_up_again(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+) -> None:
+    """If the second entry will not unload, the first is set up again, not left unloaded."""
+    from pytest_homeassistant.common import MockConfigEntry
+
+    from tests.conftest import MOCK_CONFIG, MOCK_OPTIONS
+
+    second = MockConfigEntry(
+        domain=DOMAIN,
+        title="Second",
+        data=MOCK_CONFIG,
+        options=MOCK_OPTIONS,
+        unique_id="second",
+        entry_id="second_entry_id",
+    )
+    second.add_to_hass(hass)
+    hass.config_entries.async_update_entry(second, options={"enable_websocket": False})
+    await _setup_over_http(hass, mock_config_entry, aioclient_mock)  # sets both up
+    assert second.state is ConfigEntryState.LOADED
+    old = sys.modules[PACKAGE]
+    real_unload = hass.config_entries.async_unload
+
+    async def unload(entry_id: str, *args: Any, **kwargs: Any) -> bool:
+        if entry_id == second.entry_id:
+            return False
+        return await real_unload(entry_id, *args, **kwargs)
+
+    with (
+        patch.object(hass.config_entries, "async_unload", unload),
+        pytest.raises(HomeAssistantError, match="did not unload"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    await hass.async_block_till_done()
+
+    assert mock_config_entry.state is ConfigEntryState.LOADED
+    assert second.state is ConfigEntryState.LOADED
+    assert sys.modules[PACKAGE] is old
+
+
 async def test_a_late_setup_error_puts_the_previous_code_back(
     hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, edit_code
 ) -> None:
@@ -905,6 +947,7 @@ async def test_a_late_setup_error_puts_the_previous_code_back(
     old = sys.modules[PACKAGE]
     entity_count = len(hass.states.async_entity_ids())
     listeners = hass.bus.async_listeners()["repairs_issue_registry_updated"]
+    old_flow = config_entries.HANDLERS[DOMAIN]
     edit_code(
         "__init__.py",
         "\n\n_real_setup_entry = async_setup_entry\n\n\n"
@@ -919,6 +962,7 @@ async def test_a_late_setup_error_puts_the_previous_code_back(
 
     assert mock_config_entry.state is ConfigEntryState.LOADED
     assert sys.modules[PACKAGE] is old
+    assert config_entries.HANDLERS[DOMAIN] is old_flow
     assert getattr(sys.modules["custom_components"], DOMAIN) is old
     assert type(mock_config_entry.runtime_data.coordinator).__module__.startswith(
         PACKAGE

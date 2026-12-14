@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import probatio
+from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
     ATTR_CONFIG_ENTRY_ID,
@@ -1203,7 +1204,9 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         if not await sys.modules[__name__].async_setup(hass, {}):
             raise HomeAssistantError(f"{DOMAIN} async_setup returned False")
 
-    async def _async_roll_back(entries: list, previous: list) -> None:
+    async def _async_roll_back(
+        entries: list, previous: list, old_flow: Any = None
+    ) -> None:
         """Put the code that ran before back and set the entries up on it."""
         platforms = getattr(sys.modules.get(__name__), "PLATFORMS", ())
         for entry in entries:
@@ -1223,6 +1226,11 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         # An entry that failed setup is not unloaded, so its listener may still run.
         _stop_repair_listener(hass)
         _restore_code(hass, __name__, DOMAIN, previous)
+        # Importing config_flow registered the new class; put back the old one (or none).
+        if old_flow is None:
+            config_entries.HANDLERS.pop(DOMAIN, None)
+        else:
+            config_entries.HANDLERS[DOMAIN] = old_flow
         await _async_setup_component()
         for entry in entries:
             await hass.config_entries.async_setup(entry.entry_id)
@@ -1265,18 +1273,24 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         entries = hass.config_entries.async_entries(
             DOMAIN, include_ignore=False, include_disabled=False
         )
+        unloaded = []
         for entry in entries:
             if not await hass.config_entries.async_unload(entry.entry_id):
+                # The old code is still in place: set the ones already unloaded up again.
+                for done in unloaded:
+                    await hass.config_entries.async_setup(done.entry_id)
                 raise HomeAssistantError(
                     f"{DOMAIN} did not unload; restart Home Assistant instead"
                 )
+            unloaded.append(entry)
         _stop_repair_listener(hass)  # the fresh module registers its own
         previous = _forget_code(hass, __name__, DOMAIN)
+        old_flow = config_entries.HANDLERS.get(DOMAIN)
         try:
             await hass.async_add_import_executor_job(_import_code, __name__)
             await _async_setup_component()
         except Exception as err:
-            await _async_roll_back(entries, previous)
+            await _async_roll_back(entries, previous, old_flow)
             # This handler stays registered, so the action works again once the code is fixed.
             raise HomeAssistantError(
                 f"{DOMAIN}'s new code did not load ({err}), so the previous code is "
@@ -1289,7 +1303,7 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         ]
         # A setup error is the new code's fault; a retry (the device is offline) is not.
         if any(e.state is ConfigEntryState.SETUP_ERROR for e in entries):
-            await _async_roll_back(entries, previous)
+            await _async_roll_back(entries, previous, old_flow)
             raise HomeAssistantError(
                 f"{DOMAIN}'s new code did not set up {failed}, so the previous code "
                 "is running again; see the log"
