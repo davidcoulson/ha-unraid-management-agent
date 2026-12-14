@@ -1281,12 +1281,21 @@ def _register_reload_code(hass: HomeAssistant) -> None:
                         f"{DOMAIN} did not unload; restart Home Assistant instead"
                     )
                 unloaded.append(entry)
-        except Exception:
+        except Exception as err:
             # Refused or raised (e.g. FAILED_UNLOAD): the old code is still in place, so
             # set the entries already unloaded up again, each one even if another fails.
+            down = []
             for done in unloaded:
-                with contextlib.suppress(Exception):
-                    await hass.config_entries.async_setup(done.entry_id)
+                try:
+                    ok = await hass.config_entries.async_setup(done.entry_id)
+                except Exception:
+                    ok = False
+                if not ok and done.state is not ConfigEntryState.SETUP_RETRY:
+                    down.append(done.title)
+            if down:
+                raise HomeAssistantError(
+                    f"{err}; {down} did not set up again either; restart Home Assistant"
+                ) from err
             raise
         _stop_repair_listener(hass)  # the fresh module registers its own
         previous = _forget_code(hass, __name__, DOMAIN)

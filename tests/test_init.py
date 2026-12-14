@@ -944,6 +944,42 @@ async def test_a_refused_unload_sets_the_earlier_entries_up_again(
     assert sys.modules[PACKAGE] is old
 
 
+async def test_a_refused_unload_reports_entries_that_stay_down(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+) -> None:
+    """An earlier entry that cannot be set up again is named in the error."""
+    from pytest_homeassistant.common import MockConfigEntry
+
+    from tests.conftest import MOCK_CONFIG, MOCK_OPTIONS
+
+    second = MockConfigEntry(
+        domain=DOMAIN,
+        title="Second",
+        data=MOCK_CONFIG,
+        options=MOCK_OPTIONS,
+        unique_id="second",
+        entry_id="second_entry_id",
+    )
+    second.add_to_hass(hass)
+    hass.config_entries.async_update_entry(second, options={"enable_websocket": False})
+    await _setup_over_http(hass, mock_config_entry, aioclient_mock)
+    real_unload = hass.config_entries.async_unload
+
+    async def unload(entry_id: str, *args: Any, **kwargs: Any) -> bool:
+        return entry_id != second.entry_id and await real_unload(
+            entry_id, *args, **kwargs
+        )
+
+    with (
+        patch.object(hass.config_entries, "async_unload", unload),
+        patch.object(
+            hass.config_entries, "async_setup", AsyncMock(side_effect=[False, OSError])
+        ),
+        pytest.raises(HomeAssistantError, match=r"did not set up again either"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+
+
 async def test_a_late_setup_error_puts_the_previous_code_back(
     hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, edit_code
 ) -> None:
