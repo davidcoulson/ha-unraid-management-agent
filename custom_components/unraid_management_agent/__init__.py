@@ -1233,9 +1233,10 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         entries: list, previous: list, old_flow: Any = None
     ) -> None:
         """Put the code that ran before back and set the entries up on it."""
-        entries = [  # one that was removed meanwhile is gone
-            e for e in entries if hass.config_entries.async_get_entry(e.entry_id)
-        ]
+        # Listed again: an entry removed meanwhile is gone, one added meanwhile runs the new code.
+        entries = hass.config_entries.async_entries(
+            DOMAIN, include_ignore=False, include_disabled=False
+        )
         # A retrying entry is cancelled and reset by its unload, so it needs setting up again.
         running = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)
         was_running = {e.entry_id for e in entries if e.state in running}
