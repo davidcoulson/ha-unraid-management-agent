@@ -1266,9 +1266,11 @@ def _register_reload_code(hass: HomeAssistant) -> None:
                         cleaned = False
                     # Older HA reports a platform that never loaded (it still lists it) as a
                     # failed unload: that is a failure only when something of it lives on
-                    # (entities, or a pending retry).
-                    live = platform.entities or getattr(
-                        platform, "_async_cancel_retry_setup", None
+                    # (entities, a pending retry, or a finished setup).
+                    live = (
+                        platform.entities
+                        or getattr(platform, "_async_cancel_retry_setup", None)
+                        or getattr(platform, "_setup_complete", False)
                     )
                     if not cleaned and live:
                         cleanup_failed.add(entry.entry_id)
