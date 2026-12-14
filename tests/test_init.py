@@ -940,6 +940,10 @@ async def test_a_refused_unload_sets_the_earlier_entries_up_again(
     assert mock_config_entry.state is ConfigEntryState.LOADED
     assert second.state is ConfigEntryState.LOADED
     assert sys.modules[PACKAGE] is old
+    with pytest.raises(HomeAssistantError, match="last rollback left"):
+        await hass.services.async_call(
+            DOMAIN, "reload_code", {}, blocking=True
+        )  # latched
 
 
 async def test_a_refused_unload_reports_entries_that_stay_down(
