@@ -1234,3 +1234,25 @@ async def test_a_loaded_entry_whose_entities_survive_its_unload_blocks_the_swap(
     ):
         await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
     assert sys.modules[PACKAGE] is not old
+
+
+async def test_entities_left_by_the_first_unload_stop_the_reload(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+) -> None:
+    """An unload that reports success but leaves entities must not let the modules be swapped."""
+    second = await _two_entries(hass, mock_config_entry, aioclient_mock)
+    old = sys.modules[PACKAGE]
+    real = hass.config_entries.async_unload_platforms
+
+    async def keep_entities(entry: Any, platforms: Any) -> bool:
+        return True if entry is second else await real(entry, platforms)
+
+    with (
+        patch.object(hass.config_entries, "async_unload_platforms", keep_entities),
+        pytest.raises(HomeAssistantError, match="left entities behind"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    assert sys.modules[PACKAGE] is old
+    assert (
+        mock_config_entry.state is ConfigEntryState.LOADED
+    )  # the earlier entry came back

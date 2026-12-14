@@ -1362,6 +1362,15 @@ def _register_reload_code(hass: HomeAssistant) -> None:
                     raise HomeAssistantError(
                         f"{DOMAIN}: {entry.title} did not unload and may be partly torn down"
                     )
+                # HA swallows an entity's removal error and still reports success.
+                if any(
+                    p.entities
+                    for p in async_get_platforms(hass, DOMAIN)
+                    if p.config_entry is entry
+                ):
+                    raise HomeAssistantError(
+                        f"{DOMAIN}: {entry.title} unloaded but left entities behind"
+                    )
                 unloaded.append(entry)
         except Exception as err:
             # The old code is still in place: bring back what this call already unloaded.
