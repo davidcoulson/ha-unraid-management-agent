@@ -1356,6 +1356,12 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         unloaded: list = []
         try:
             for entry in entries:
+                # Kept from before the unload: a destroyed platform leaves HA's list.
+                platforms = [
+                    p
+                    for p in async_get_platforms(hass, DOMAIN)
+                    if p.config_entry is entry
+                ]
                 if not await hass.config_entries.async_unload(entry.entry_id):
                     # Its platforms are torn down one by one and some may be gone already;
                     # only a restart makes that entry whole again.
@@ -1363,11 +1369,10 @@ def _register_reload_code(hass: HomeAssistant) -> None:
                         f"{DOMAIN}: {entry.title} did not unload and may be partly torn down"
                     )
                 # HA swallows an entity's removal error and still reports success.
-                if any(
-                    p.entities
-                    for p in async_get_platforms(hass, DOMAIN)
-                    if p.config_entry is entry
-                ):
+                if any(p.entities for p in platforms):
+                    hass.data[_BLOCKED] = (
+                        True  # old entities live on: only a restart helps
+                    )
                     raise HomeAssistantError(
                         f"{DOMAIN}: {entry.title} unloaded but left entities behind"
                     )
