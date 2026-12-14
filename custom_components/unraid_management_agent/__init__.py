@@ -1080,6 +1080,11 @@ def _restore_code(
 
 
 _RELOADING = "unraid_management_agent_reloading"
+# Set when a rollback leaves the new code running: reload_code refuses until a restart.
+_BLOCKED = "unraid_management_agent_reload_blocked"
+_BLOCKED_MESSAGE = (
+    f"{DOMAIN}'s last rollback left the new code running; restart Home Assistant"
+)
 
 
 def _stop_repair_listener(hass: HomeAssistant) -> None:
@@ -1204,25 +1209,84 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         if not await sys.modules[__name__].async_setup(hass, {}):
             raise HomeAssistantError(f"{DOMAIN} async_setup returned False")
 
+    async def _async_set_up(entries: list) -> list[str]:
+        """Set each entry up whatever happens to the others; return the titles that are down."""
+        ok = (
+            ConfigEntryState.LOADED,
+            ConfigEntryState.SETUP_RETRY,
+        )  # a retry finishes itself
+        down = []
+        for entry in entries:
+            with contextlib.suppress(Exception):  # the state says what happened
+                await hass.config_entries.async_setup(entry.entry_id)
+            if entry.state not in ok:
+                down.append(entry.title)
+        return down
+
+    async def _refuse_when_blocked(call: ServiceCall) -> None:
+        raise HomeAssistantError(_BLOCKED_MESSAGE)
+
     async def _async_roll_back(
         entries: list, previous: list, old_flow: Any = None
     ) -> None:
         """Put the code that ran before back and set the entries up on it."""
         platforms = getattr(sys.modules.get(__name__), "PLATFORMS", ())
-        for entry in entries:
-            if entry.state is ConfigEntryState.SETUP_ERROR:
+        # A retrying entry is cancelled and reset by its unload, so it needs setting up again.
+        running = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)
+        was_running = [e for e in entries if e.state in running]
+        unloaded: list = []
+        stuck: list[str] = []
+        stuck_platforms: list[str] = []
+        for entry in entries:  # every entry, even after one that will not unload
+            if entry.state in (
+                ConfigEntryState.SETUP_ERROR,
+                ConfigEntryState.SETUP_RETRY,
+            ):
                 # HA never unloads a failed setup, but the new code may have set platforms
                 # up before it failed: their entities would outlive the rollback.
                 for platform in platforms:
-                    with contextlib.suppress(ValueError):  # platform never set up
-                        await hass.config_entries.async_forward_entry_unload(
+                    try:
+                        cleaned = await hass.config_entries.async_forward_entry_unload(
                             entry, platform
                         )
-            if not await hass.config_entries.async_unload(entry.entry_id):
-                raise HomeAssistantError(
-                    f"{DOMAIN}'s new code failed and {entry.title} did not unload, "
-                    "so the previous code was not put back; restart Home Assistant"
-                )
+                    except ValueError:  # platform never set up
+                        continue
+                    except Exception:
+                        cleaned = False
+                    if not cleaned:
+                        stuck_platforms.append(entry.title)
+            try:
+                ok = await hass.config_entries.async_unload(entry.entry_id)
+            except Exception:  # e.g. OperationNotAllowed for FAILED_UNLOAD
+                ok = False
+            if ok:
+                unloaded.append(entry)
+            else:
+                stuck.append(entry.title)
+        stuck += [
+            t for t in stuck_platforms if t not in stuck
+        ]  # entities may outlive a swap
+        if stuck:
+            hass.data[_BLOCKED] = True  # a second call would swap modules under it
+            # The new code is still partly running, so swapping modules under it is unsafe.
+            # Keep it, and bring back the entries that had been running on it.
+            down = await _async_set_up(
+                [
+                    e
+                    for e in unloaded
+                    if e in was_running and e.title not in stuck_platforms
+                ]
+            )
+            # The entry setups ran the new async_setup/async_register: put the guard back.
+            async_register_admin_service(
+                hass, DOMAIN, "reload_code", _refuse_when_blocked
+            )
+            note = f"; {down} did not set up again" if down else ""
+            raise HomeAssistantError(
+                f"{DOMAIN}'s new code failed and {stuck} did not unload, so the previous "
+                f"code was not put back and the new code is still running{note}; "
+                "restart Home Assistant"
+            )
         # An entry that failed setup is not unloaded, so its listener may still run.
         _stop_repair_listener(hass)
         _restore_code(hass, __name__, DOMAIN, previous)
@@ -1232,14 +1296,7 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         else:
             config_entries.HANDLERS[DOMAIN] = old_flow
         await _async_setup_component()
-        for entry in entries:
-            await hass.config_entries.async_setup(entry.entry_id)
-        # A retry (the device is offline) is not a failure of the old code.
-        failed = [
-            e.title
-            for e in entries
-            if e.state not in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)
-        ]
+        failed = await _async_set_up(entries)
         if failed:
             raise HomeAssistantError(
                 f"{DOMAIN}'s new code failed, and the previous code did not set up "
@@ -1252,6 +1309,10 @@ def _register_reload_code(hass: HomeAssistant) -> None:
             busy = HomeAssistantError(f"{DOMAIN} is already reloading its code")
             _fire_hot_reload(hass, call, ok=False, error=str(busy))
             raise busy
+        if hass.data.get(_BLOCKED):
+            blocked = HomeAssistantError(_BLOCKED_MESSAGE)
+            _fire_hot_reload(hass, call, ok=False, error=str(blocked))
+            raise blocked
         hass.data[_RELOADING] = True
         try:
             await _reload(call)
@@ -1273,30 +1334,21 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         entries = hass.config_entries.async_entries(
             DOMAIN, include_ignore=False, include_disabled=False
         )
-        unloaded = []
+        unloaded: list = []
         try:
             for entry in entries:
                 if not await hass.config_entries.async_unload(entry.entry_id):
+                    # Its platforms are torn down one by one and some may be gone already;
+                    # only a restart makes that entry whole again.
                     raise HomeAssistantError(
-                        f"{DOMAIN} did not unload; restart Home Assistant instead"
+                        f"{DOMAIN}: {entry.title} did not unload and may be partly torn down"
                     )
                 unloaded.append(entry)
         except Exception as err:
-            # Refused or raised (e.g. FAILED_UNLOAD): the old code is still in place, so
-            # set the entries already unloaded up again, each one even if another fails.
-            down = []
-            for done in unloaded:
-                try:
-                    ok = await hass.config_entries.async_setup(done.entry_id)
-                except Exception:
-                    ok = False
-                if not ok and done.state is not ConfigEntryState.SETUP_RETRY:
-                    down.append(done.title)
-            if down:
-                raise HomeAssistantError(
-                    f"{err}; {down} did not set up again either; restart Home Assistant"
-                ) from err
-            raise
+            # The old code is still in place: bring back what this call already unloaded.
+            down = await _async_set_up(unloaded)
+            note = f"; {down} did not set up again either" if down else ""
+            raise HomeAssistantError(f"{err}{note}; restart Home Assistant") from err
         _stop_repair_listener(hass)  # the fresh module registers its own
         previous = _forget_code(hass, __name__, DOMAIN)
         old_flow = config_entries.HANDLERS.get(DOMAIN)

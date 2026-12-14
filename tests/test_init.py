@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 import pytest
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntryState, OperationNotAllowed
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
@@ -899,7 +899,7 @@ async def test_an_import_error_puts_the_previous_code_back(
     assert mock_config_entry.state is ConfigEntryState.LOADED
 
 
-@pytest.mark.parametrize("failure", [False, config_entries.OperationNotAllowed("x")])
+@pytest.mark.parametrize("failure", [False, config_entries.OperationNotAllowed("nope")])
 async def test_a_refused_unload_sets_the_earlier_entries_up_again(
     hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, failure
 ) -> None:
@@ -932,9 +932,7 @@ async def test_a_refused_unload_sets_the_earlier_entries_up_again(
 
     with (
         patch.object(hass.config_entries, "async_unload", unload),
-        pytest.raises(
-            OperationNotAllowed if failure else HomeAssistantError,
-        ),
+        pytest.raises(HomeAssistantError, match=r"Second did not unload|nope"),
     ):
         await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
     await hass.async_block_till_done()
@@ -1031,3 +1029,94 @@ async def test_reload_code_refuses_to_overlap(
     hass.data.pop("unraid_management_agent_reloading")
     await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
     assert "unraid_management_agent_reloading" not in hass.data
+
+
+async def _two_entries(
+    hass: HomeAssistant, mock_config_entry: Any, aioclient_mock: Any
+) -> Any:
+    """Set the fixture's entry and a second one up, over HTTP only."""
+    from pytest_homeassistant.common import MockConfigEntry
+
+    from tests.conftest import MOCK_CONFIG, MOCK_OPTIONS
+
+    second = MockConfigEntry(
+        domain=DOMAIN,
+        title="Second",
+        data=MOCK_CONFIG,
+        options=MOCK_OPTIONS,
+        unique_id="second",
+        entry_id="second_entry_id",
+    )
+    second.add_to_hass(hass)
+    hass.config_entries.async_update_entry(second, options={"enable_websocket": False})
+    await _setup_over_http(hass, mock_config_entry, aioclient_mock)
+    return second
+
+
+_FAIL_SECOND = (
+    "\n\n_real_setup_entry = async_setup_entry\n\n\n"
+    "async def async_setup_entry(hass, entry):\n"
+    "    if entry.title == 'Second':\n"
+    "        raise RuntimeError('boom')\n"
+    "    return await _real_setup_entry(hass, entry)\n"
+)
+
+
+async def test_a_refused_unload_in_the_rollback_keeps_the_new_code(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, edit_code
+) -> None:
+    """New code stays (and reload_code is refused) when it cannot be unloaded for a rollback."""
+    second = await _two_entries(hass, mock_config_entry, aioclient_mock)
+    old = sys.modules[PACKAGE]
+    edit_code("__init__.py", _FAIL_SECOND)
+    real_unload = hass.config_entries.async_unload
+
+    async def unload(entry_id: str, *args: Any, **kwargs: Any) -> bool:
+        if entry_id == second.entry_id and sys.modules[PACKAGE] is not old:
+            return False
+        return await real_unload(entry_id, *args, **kwargs)
+
+    with (
+        patch.object(hass.config_entries, "async_unload", unload),
+        pytest.raises(
+            HomeAssistantError, match=r"\['Second'\] did not unload"
+        ) as raised,
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    await hass.async_block_till_done()
+
+    assert "did not set up again" not in str(raised.value)
+    assert mock_config_entry.state is ConfigEntryState.LOADED  # back, on the new code
+    new = sys.modules[PACKAGE]
+    assert new is not old
+    with pytest.raises(HomeAssistantError, match="restart Home Assistant"):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    assert sys.modules[PACKAGE] is new
+
+
+async def test_failed_platform_cleanup_in_the_rollback_keeps_the_new_code(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules, edit_code
+) -> None:
+    """A platform of the failed entry that will not unload blocks the module swap."""
+    second = await _two_entries(hass, mock_config_entry, aioclient_mock)
+    old = sys.modules[PACKAGE]
+    edit_code("__init__.py", _FAIL_SECOND)
+    real = hass.config_entries.async_forward_entry_unload
+
+    async def forward_unload(entry: Any, platform: str) -> bool:
+        if entry is second and sys.modules[PACKAGE] is not old:
+            return False
+        return await real(entry, platform)
+
+    with (
+        patch.object(hass.config_entries, "async_forward_entry_unload", forward_unload),
+        patch.object(
+            hass.config_entries, "async_setup", wraps=hass.config_entries.async_setup
+        ) as setup,
+        pytest.raises(HomeAssistantError, match="new code is still running"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+
+    assert sys.modules[PACKAGE] is not old
+    # Once for the new code's failed setup; the fallback does not set it up again.
+    assert [c.args[0] for c in setup.call_args_list].count(second.entry_id) == 1
