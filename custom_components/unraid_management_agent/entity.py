@@ -61,9 +61,9 @@ class UnraidBaseEntity(CoordinatorEntity["UnraidDataUpdateCoordinator"]):
 
     _attr_has_entity_name = True
 
-    # Opt in only when state comes from the telemetry snapshot and the
-    # callback does not depend on time or run work on unrelated messages.
-    filter_websocket_updates = False
+    # Fork: filter by default (a skipped read is at most one poll stale); opt
+    # out when the callback depends on time or needs every message as a sample.
+    filter_websocket_updates = True
 
     def __init__(
         self,
