@@ -69,9 +69,9 @@ jobs:
           if [ "$CHANNEL" = dev ]; then
             CORE=https://github.com/home-assistant/core/archive/refs/heads/dev.tar.gz
             uv pip install -e . "homeassistant @ $CORE" \
-              "pytest-homeassistant @ $CORE#subdirectory=packages/pytest-homeassistant" "${TEST_TOOLS[@]}"
+              "pytest-homeassistant[bluetooth] @ $CORE#subdirectory=packages/pytest-homeassistant" "${TEST_TOOLS[@]}"
           elif [ -n "$HARNESS_VERSION" ]; then
-            uv pip install -e . "homeassistant==$HA_VERSION" "pytest-homeassistant==$HARNESS_VERSION" "${TEST_TOOLS[@]}"
+            uv pip install -e . "homeassistant==$HA_VERSION" "pytest-homeassistant[bluetooth]==$HARNESS_VERSION" "${TEST_TOOLS[@]}"
           else
             uv pip install -e . "homeassistant==$HA_VERSION"
           fi
