@@ -1300,3 +1300,53 @@ async def test_an_entry_added_during_the_reload_is_rolled_back_too(
     assert sys.modules[PACKAGE] is old
     assert added.state is ConfigEntryState.LOADED
     assert type(added.runtime_data.coordinator) is old.UnraidDataUpdateCoordinator
+
+
+async def test_reload_code_replaces_the_integration_record(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+) -> None:
+    """The cached Integration is rescanned, so a platform file new in the update can load."""
+    from homeassistant.loader import DATA_INTEGRATIONS
+
+    await _setup_over_http(hass, mock_config_entry, aioclient_mock)
+    old_record = hass.data[DATA_INTEGRATIONS][DOMAIN]
+
+    await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    await hass.async_block_till_done()
+
+    assert hass.data[DATA_INTEGRATIONS][DOMAIN] is not old_record
+
+
+async def test_reload_code_rollback_restores_the_integration_record(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+) -> None:
+    """New code that does not set up puts the old Integration record back."""
+    from homeassistant.loader import DATA_INTEGRATIONS
+
+    await _setup_over_http(hass, mock_config_entry, aioclient_mock)
+    old_record = hass.data[DATA_INTEGRATIONS][DOMAIN]
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(f"{BASE_URL}/health", status=401)
+
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+
+    assert hass.data[DATA_INTEGRATIONS][DOMAIN] is old_record
+
+
+async def test_reload_code_refuses_when_the_domain_is_not_rescanned(
+    hass: HomeAssistant, mock_config_entry, aioclient_mock, keep_modules
+) -> None:
+    """If Home Assistant no longer accepts the files, nothing is unloaded."""
+    await _setup_over_http(hass, mock_config_entry, aioclient_mock)
+
+    async def none_found(hass):
+        return {}
+
+    with (
+        patch(f"{PACKAGE}.async_get_custom_components", none_found, create=True),
+        pytest.raises(HomeAssistantError, match="does not accept"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+
+    assert mock_config_entry.state is ConfigEntryState.LOADED
