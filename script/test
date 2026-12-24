@@ -125,7 +125,7 @@ uv pip uninstall pytest-homeassistant-custom-component >/dev/null 2>&1 || true
 uv pip install \
     -e . \
     "homeassistant==${TEST_HOME_ASSISTANT_VERSION}" \
-    "pytest-homeassistant==${TEST_PLUGIN_VERSION}" \
+    "pytest-homeassistant[bluetooth]==${TEST_PLUGIN_VERSION}" \
     "pytest>=8.0.0" \
     "pytest-asyncio>=0.23.0" \
     "pytest-cov>=4.0.0" \

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Install `pytest-homeassistant` with its `bluetooth` extra, so the tests use the `habluetooth` version Home Assistant pins. Version 10 breaks the test plugin.
+
 ## [2026.12.14.4] — 2026-12-14
 
 ### Fixed
