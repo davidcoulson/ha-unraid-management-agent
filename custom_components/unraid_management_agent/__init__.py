@@ -2,20 +2,12 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import importlib
-import importlib.util
-import json
 import logging
-import sys
 from collections.abc import Callable, Coroutine
-from pathlib import Path
 from typing import Any, Final
 
 import probatio
-from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
     ATTR_CONFIG_ENTRY_ID,
     CONF_API_TOKEN,
@@ -23,7 +15,7 @@ from homeassistant.const import (
     CONF_PORT,
     Platform,
 )
-from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryNotReady,
@@ -35,35 +27,10 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.entity_platform import async_get_platforms
-from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
-from homeassistant.loader import (
-    BASE_PRELOAD_PLATFORMS,
-    DATA_CUSTOM_COMPONENTS,
-    DATA_INTEGRATIONS,
-    async_get_custom_components,
-)
 from homeassistant.util import slugify
 
-try:
-    from homeassistant.helpers.translation import async_invalidate_translations
-except ImportError:  # Home Assistant before 2026.11
-    from homeassistant.helpers.translation import _async_get_translations_cache
-
-    def async_invalidate_translations(
-        hass: HomeAssistant, integrations: set[str]
-    ) -> None:
-        """Forget the names read from translations, so the next use reads the files again."""
-        data = _async_get_translations_cache(hass).cache_data
-        for loaded in data.loaded.values():
-            loaded.difference_update(integrations)
-        for categories in data.cache.values():
-            for components in categories.values():
-                for domain in integrations:
-                    components.pop(domain, None)
-
-
+from . import hot_reload
 from .api import (
     UnraidAuthenticationError,
     UnraidClient,
@@ -642,7 +609,6 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     await async_register_frontend(hass)
     # Register services once at integration level (not per entry)
     await async_setup_services(hass)
-    _register_reload_code(hass)
     return True
 
 
@@ -676,9 +642,7 @@ def _async_remove_legacy_repairs(hass: HomeAssistant, entry: UnraidConfigEntry) 
 
 async def async_setup_entry(hass: HomeAssistant, entry: UnraidConfigEntry) -> bool:
     """Set up Unraid Management Agent from a config entry."""
-    global _RUNNING_CODE  # noqa: PLW0603
-    if _RUNNING_CODE is None:
-        _RUNNING_CODE = await hass.async_add_executor_job(_code_signature)
+    hot_reload.async_register(hass)
     _async_remove_legacy_repairs(hass, entry)
     host = entry.data[CONF_HOST]
     port = entry.data[CONF_PORT]
@@ -807,11 +771,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UnraidConfigEntry) -> bo
 
     entry.async_on_unload(coordinator.async_add_listener(_on_coordinator_update))
 
-    _listen_for_restart_repairs(
-        hass
-    )  # before the sweep: a repair raised in between is caught
-    _clear_marketplace_restart(hass)
-    await _clear_restart_if_same_code(hass)
+    await hot_reload.async_setup_entry_done(hass, on_same_code=_refresh_frontend)
     return True
 
 
@@ -839,6 +799,12 @@ async def async_remove_config_entry_device(
     return False
 
 
+async def _refresh_frontend(hass: HomeAssistant) -> None:
+    """After a frontend-only update: rebuild the card URL's digest."""
+    hass.data.pop(_REGISTERED, None)
+    await async_register_frontend(hass)
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: UnraidConfigEntry) -> bool:
     """Unload a config entry."""
     if unload_ok := await hass.config_entries.async_unload_platforms(
@@ -848,12 +814,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: UnraidConfigEntry) -> b
         await entry.runtime_data.coordinator.async_stop_websocket()
         # Close the client session
         await entry.runtime_data.client.close()
-        # The last entry going also covers reload_code: the fresh module registers its own listener.
-        if not any(
-            e is not entry and e.state is ConfigEntryState.LOADED
-            for e in hass.config_entries.async_entries(DOMAIN)
-        ) and (unsub := hass.data.get(DOMAIN, {}).pop("repair_unsub", None)):
-            unsub()
+        hot_reload.unload_entry_done(hass, entry)
 
     return unload_ok
 
@@ -1034,428 +995,3 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     total = len(container_services) + len(vm_services) + len(no_arg_services) + 2
     _LOGGER.info("Registered %d services for Unraid Management Agent", total)
-
-
-def _import_code(package: str) -> None:
-    """
-    Import the new code in the import executor, not the event loop.
-
-    After an unload HA still lists "<domain>.<platform>" as loaded, so it
-    would import the new modules in the event loop (and warn about it);
-    once they are in sys.modules its own import is a cache hit.
-    """
-    module = importlib.import_module(package)
-    # The new module's list, plus what HA preloads with a package (diagnostics, ...).
-    for name in (*module.PLATFORMS, *BASE_PRELOAD_PLATFORMS):
-        if importlib.util.find_spec(f"{package}.{name}") is not None:
-            importlib.import_module(f"{package}.{name}")
-
-
-def _syntax_error() -> str | None:
-    """Return the first .py file of the package that does not compile, as "file line N: msg"."""
-    root = Path(__file__).parent
-    for path in sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts):
-        try:
-            compile(path.read_bytes(), str(path), "exec")
-        except (SyntaxError, ValueError) as err:
-            line = getattr(err, "lineno", None)
-            return f"{path.relative_to(root)} line {line}: {getattr(err, 'msg', err)}"
-    return None
-
-
-def _forget_code(
-    hass: HomeAssistant, package: str, domain: str
-) -> list[tuple[dict, str, Any]]:
-    """
-    Drop a package's modules so the next setup imports them from disk again.
-
-    Home Assistant keeps its own copy of each imported integration module
-    (hass.data["components"], keyed "<domain>" and "<domain>.<platform>") next
-    to Python's sys.modules; both have to go. Returns what was dropped as
-    (cache, name, module), for _restore_code.
-    """
-    dropped = []
-    for cache, root in (
-        (sys.modules, package),
-        (hass.data.get("components", {}), domain),
-        (hass.data.get("missing_platforms", {}), domain),
-    ):
-        for name in [n for n in cache if n == root or n.startswith(root + ".")]:
-            dropped.append((cache, name, cache.pop(name)))
-    importlib.invalidate_caches()  # a file added since the last import may not be found
-    return dropped
-
-
-def _restore_code(
-    hass: HomeAssistant,
-    package: str,
-    domain: str,
-    dropped: list[tuple[dict, str, Any]],
-) -> None:
-    """Swap the new modules out and the ones _forget_code dropped back in."""
-    _forget_code(hass, package, domain)
-    for cache, name, module in dropped:
-        cache[name] = module
-    # The import system also keeps the module as an attribute of its parent package
-    if (
-        parent := sys.modules.get(package.rpartition(".")[0])
-    ) and package in sys.modules:
-        setattr(parent, domain, sys.modules[package])
-
-
-_RELOADING = "unraid_management_agent_reloading"
-# Set when a rollback leaves the new code running: reload_code refuses until a restart.
-_BLOCKED = "unraid_management_agent_reload_blocked"
-_BLOCKED_MESSAGE = (
-    f"{DOMAIN}'s last rollback left the new code running; restart Home Assistant"
-)
-
-
-def _stop_repair_listener(hass: HomeAssistant) -> None:
-    """Stop the Marketplace repair listener, if one is running."""
-    if unsub := hass.data.get(DOMAIN, {}).pop("repair_unsub", None):
-        unsub()
-
-
-_CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text())[
-    "version"
-]
-
-
-def _fire_hot_reload(
-    hass: HomeAssistant, call: ServiceCall, *, ok: bool, error: str | None = None
-) -> None:
-    """
-    Fire the hot_reload event, as every integration with ha-hot-reload does.
-
-    One automation can then notify about all of them. The version is the code running
-    now: this module is the new one after a reload, the old one after a rollback. The previous version
-    is this function's own module: the code that was running when the action was called.
-    """
-    running = getattr(sys.modules.get(__name__), "_CODE_VERSION", _CODE_VERSION)
-    data = {
-        "domain": DOMAIN,
-        "ok": ok,
-        "version": running,
-        "previous_version": _CODE_VERSION,
-        "error": error,
-    }
-    hass.bus.async_fire("hot_reload", data, context=call.context)
-
-
-def _code_signature() -> str | None:
-    """sha256 of the .py files and the manifest's requirements (blocking: run in the executor)."""
-    root = Path(__file__).parent
-    try:
-        digest = hashlib.sha256()
-        for path in sorted(
-            p for p in root.rglob("*.py") if "__pycache__" not in p.parts
-        ):
-            digest.update(str(path.relative_to(root)).encode())
-            digest.update(path.read_bytes())
-        manifest = json.loads((root / "manifest.json").read_text())
-        digest.update(json.dumps(manifest.get("requirements", [])).encode())
-    except OSError:
-        return None
-    return digest.hexdigest()
-
-
-# The Python this import is, hashed once: an options reload runs setup again on the same
-# modules, and reload_code imports fresh ones, which start at None.
-_RUNNING_CODE: str | None = None
-
-
-def _clear_marketplace_restart(hass: HomeAssistant, *, same_code: bool = False) -> None:
-    """
-    Drop Marketplace's "restart to finish the update" repairs for Unraid Management Agent.
-
-    Marketplace cannot see reload_code, so they would stay until a restart. Called from
-    entry setup, it uses the new code's version even when the old handler did the reload;
-    a repair for any other version still waits, unless ``same_code``: the Python on disk
-    is the code running, so the update changed only the frontend.
-    """
-    for (domain, issue_id), issue in list(ir.async_get(hass).issues.items()):
-        if (
-            domain == "marketplace"
-            and issue_id.startswith("restart_required_")
-            and issue.issue_domain == DOMAIN
-            and (
-                same_code
-                or issue_id.rsplit("/", 1)[-1].removeprefix("v") == _CODE_VERSION
-            )
-        ):
-            ir.async_delete_issue(hass, domain, issue_id)
-
-
-async def _clear_restart_if_same_code(hass: HomeAssistant) -> None:
-    """Drop our restart repairs when the Python on disk is the code running (frontend-only)."""
-    if (
-        _RUNNING_CODE is not None
-        and await hass.async_add_executor_job(_code_signature) == _RUNNING_CODE
-    ):
-        _clear_marketplace_restart(hass, same_code=True)
-        # The card URL's digest was built when the frontend was first registered: rebuild it.
-        hass.data.pop(_REGISTERED, None)
-        await async_register_frontend(hass)
-
-
-def _listen_for_restart_repairs(hass: HomeAssistant) -> None:
-    """One listener for the domain, however many entries (the repair comes after the files)."""
-    data = hass.data.setdefault(DOMAIN, {})
-    if "repair_unsub" in data:
-        return
-
-    async def _on_issue(event: Event) -> None:
-        if (
-            event.data.get("action") in ("create", "update")
-            and event.data.get("domain") == "marketplace"
-            and str(event.data.get("issue_id", "")).startswith("restart_required_")
-        ):
-            await _clear_restart_if_same_code(hass)
-
-    data["repair_unsub"] = hass.bus.async_listen(
-        "repairs_issue_registry_updated", _on_issue
-    )
-
-
-@callback
-def _register_reload_code(hass: HomeAssistant) -> None:
-    """
-    Dev: unraid_management_agent.reload_code loads the Python files from disk.
-
-    A syntax error is found before anything is unloaded; an error while importing or
-    setting up puts the previous code back (in memory only: a module imported lazily
-    later loads the new file).
-    """
-
-    async def _async_setup_component() -> None:
-        # Registers the services again, so they run the code now in sys.modules
-        if not await sys.modules[__name__].async_setup(hass, {}):
-            raise HomeAssistantError(f"{DOMAIN} async_setup returned False")
-
-    async def _async_set_up(entries: list) -> list[str]:
-        """Set each entry up whatever happens to the others; return the titles that are down."""
-        ok = (
-            ConfigEntryState.LOADED,
-            ConfigEntryState.SETUP_RETRY,
-        )  # a retry finishes itself
-        down = []
-        for entry in entries:
-            if hass.config_entries.async_get_entry(entry.entry_id) is None:
-                continue  # removed meanwhile: nothing to set up
-            with contextlib.suppress(Exception):  # the state says what happened
-                await hass.config_entries.async_setup(entry.entry_id)
-            if entry.state not in ok:
-                down.append(entry.title)
-        return down
-
-    async def _refuse_when_blocked(call: ServiceCall) -> None:
-        raise HomeAssistantError(_BLOCKED_MESSAGE)
-
-    async def _async_roll_back(
-        entries: list, previous: list, old_flow: Any = None
-    ) -> None:
-        """Put the code that ran before back and set the entries up on it."""
-        # Listed again: an entry removed meanwhile is gone, one added meanwhile runs the new code.
-        entries = hass.config_entries.async_entries(
-            DOMAIN, include_ignore=False, include_disabled=False
-        )
-        # A retrying entry is cancelled and reset by its unload, so it needs setting up again.
-        running = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)
-        was_running = {e.entry_id for e in entries if e.state in running}
-        unloaded: list = []
-        stuck: dict[str, str] = {}  # entry_id -> title: still running the new code
-        cleanup_failed: set[str] = set()  # entry_ids whose platforms may outlive a swap
-        for entry in entries:  # every entry, even after one that will not unload
-            platforms = [
-                p for p in async_get_platforms(hass, DOMAIN) if p.config_entry is entry
-            ]
-            if entry.state in (
-                ConfigEntryState.SETUP_ERROR,
-                ConfigEntryState.SETUP_RETRY,
-            ):
-                # HA never unloads a failed setup, but the new code may have set platforms
-                # up before it failed: their entities would outlive the rollback.
-                for platform in [
-                    p
-                    for p in async_get_platforms(hass, DOMAIN)
-                    if p.config_entry is entry
-                ]:
-                    try:
-                        cleaned = await hass.config_entries.async_forward_entry_unload(
-                            entry, platform.domain
-                        )
-                    except Exception:
-                        cleaned = False
-                    # Older HA reports a platform that never loaded (it still lists it) as a
-                    # failed unload: that is a failure only when something of it lives on
-                    # (entities, a pending retry, or a finished setup).
-                    live = (
-                        platform.entities
-                        or getattr(platform, "_async_cancel_retry_setup", None)
-                        or getattr(platform, "_setup_complete", False)
-                    )
-                    if not cleaned and live:
-                        cleanup_failed.add(entry.entry_id)
-            try:
-                ok = await hass.config_entries.async_unload(entry.entry_id)
-            except Exception:  # e.g. OperationNotAllowed for FAILED_UNLOAD
-                ok = False
-            if ok:
-                unloaded.append(entry)
-                # HA swallows an entity's removal error and still reports success.
-                if any(p.entities for p in platforms):
-                    cleanup_failed.add(entry.entry_id)
-            else:
-                stuck[entry.entry_id] = entry.title
-        for entry in entries:  # entities may outlive a swap
-            if entry.entry_id in cleanup_failed:
-                stuck[entry.entry_id] = entry.title
-        if stuck:
-            hass.data[_BLOCKED] = True  # a second call would swap modules under it
-            # The new code is still partly running, so swapping modules under it is unsafe.
-            # Keep it, and bring back the entries that had been running on it.
-            down = await _async_set_up(
-                [
-                    e
-                    for e in unloaded
-                    if e.entry_id in was_running and e.entry_id not in stuck
-                ]
-            )
-            # The entry setups ran the new async_setup/async_register: put the guard back.
-            async_register_admin_service(
-                hass, DOMAIN, "reload_code", _refuse_when_blocked
-            )
-            note = f"; {down} did not set up again" if down else ""
-            raise HomeAssistantError(
-                f"{DOMAIN}'s new code failed and {list(stuck.values())} did not unload, "
-                f"so the previous code was not put back and the new code is still "
-                f"running{note}; restart Home Assistant"
-            )
-        # An entry that failed setup is not unloaded, so its listener may still run.
-        _stop_repair_listener(hass)
-        _restore_code(hass, __name__, DOMAIN, previous)
-        # Importing config_flow registered the new class; put back the old one (or none).
-        if old_flow is None:
-            config_entries.HANDLERS.pop(DOMAIN, None)
-        else:
-            config_entries.HANDLERS[DOMAIN] = old_flow
-        await _async_setup_component()
-        failed = await _async_set_up(entries)
-        if failed:
-            raise HomeAssistantError(
-                f"{DOMAIN}'s new code failed, and the previous code did not set up "
-                f"{failed} again either; restart Home Assistant"
-            )
-
-    async def _reload_code(call: ServiceCall) -> None:
-        # A plain hass.data key, so it survives the module swap.
-        if hass.data.get(_RELOADING):
-            busy = HomeAssistantError(f"{DOMAIN} is already reloading its code")
-            _fire_hot_reload(hass, call, ok=False, error=str(busy))
-            raise busy
-        if hass.data.get(_BLOCKED):
-            blocked = HomeAssistantError(_BLOCKED_MESSAGE)
-            _fire_hot_reload(hass, call, ok=False, error=str(blocked))
-            raise blocked
-        hass.data[_RELOADING] = True
-        try:
-            await _reload(call)
-        except Exception as err:
-            _fire_hot_reload(hass, call, ok=False, error=str(err))
-            raise
-        else:
-            _fire_hot_reload(hass, call, ok=True)
-        finally:
-            hass.data.pop(_RELOADING, None)
-
-    async def _reload(call: ServiceCall) -> None:
-        # Checked before anything is unloaded, so a typo costs nothing.
-        if problem := await hass.async_add_executor_job(_syntax_error):
-            raise HomeAssistantError(
-                f"{DOMAIN} was not reloaded: {problem}. The running code is unchanged"
-            )
-        hass.data.pop(DATA_CUSTOM_COMPONENTS, None)  # so the next line scans the folder again
-        integration = (await async_get_custom_components(hass)).get(DOMAIN)
-        if integration is None:
-            raise HomeAssistantError(
-                f"{DOMAIN} was not reloaded: Home Assistant does not accept the files on "
-                "disk; see the log. The running code is unchanged"
-            )
-        # Disabled and ignored entries are never set up, so they are not ours to reload.
-        entries = hass.config_entries.async_entries(
-            DOMAIN, include_ignore=False, include_disabled=False
-        )
-        unloaded: list = []
-        try:
-            for entry in entries:
-                # Kept from before the unload: a destroyed platform leaves HA's list.
-                platforms = [
-                    p
-                    for p in async_get_platforms(hass, DOMAIN)
-                    if p.config_entry is entry
-                ]
-                if not await hass.config_entries.async_unload(entry.entry_id):
-                    # Its platforms are torn down one by one and some may be gone already;
-                    # only a restart makes that entry whole again.
-                    raise HomeAssistantError(
-                        f"{DOMAIN}: {entry.title} did not unload and may be partly torn down"
-                    )
-                # HA swallows an entity's removal error and still reports success.
-                if any(p.entities for p in platforms):
-                    hass.data[_BLOCKED] = (
-                        True  # old entities live on: only a restart helps
-                    )
-                    raise HomeAssistantError(
-                        f"{DOMAIN}: {entry.title} unloaded but left entities behind"
-                    )
-                unloaded.append(entry)
-        except Exception as err:
-            hass.data[_BLOCKED] = (
-                True  # an entry may be partly torn down: only a restart helps
-            )
-            # The old code is still in place: bring back what this call already unloaded.
-            down = await _async_set_up(unloaded)
-            note = f"; {down} did not set up again either" if down else ""
-            raise HomeAssistantError(f"{err}{note}; restart Home Assistant") from err
-        _stop_repair_listener(hass)  # the fresh module registers its own
-        previous = _forget_code(hass, __name__, DOMAIN)
-        # HA's record lists the files from startup and it keeps names read from translations:
-        # without this a new platform file cannot load. One assignment (others look it up
-        # meanwhile); a rollback restores it.
-        records = hass.data[DATA_INTEGRATIONS]
-        previous.append((records, DOMAIN, records[DOMAIN]))
-        records[DOMAIN] = integration
-        async_invalidate_translations(hass, {DOMAIN})
-        old_flow = config_entries.HANDLERS.get(DOMAIN)
-        failed: list[str] = []
-        try:
-            await hass.async_add_import_executor_job(_import_code, __name__)
-            await _async_setup_component()
-            for e in entries:
-                # Looked up again: the entry may have been removed or set up meanwhile.
-                current = hass.config_entries.async_get_entry(e.entry_id)
-                if current is None or current.state is not ConfigEntryState.NOT_LOADED:
-                    continue
-                if not await hass.config_entries.async_setup(e.entry_id):
-                    failed.append(e.title)
-        except Exception as err:
-            await _async_roll_back(entries, previous, old_flow)
-            # This handler stays registered, so the action works again once the code is fixed.
-            raise HomeAssistantError(
-                f"{DOMAIN}'s new code did not load ({err}), so the previous code is "
-                f"running again. Fix it and call {DOMAIN}.reload_code again"
-            ) from err
-        # A setup error is the new code's fault; a retry (the device is offline) is not.
-        if any(e.state is ConfigEntryState.SETUP_ERROR for e in entries):
-            await _async_roll_back(entries, previous, old_flow)
-            raise HomeAssistantError(
-                f"{DOMAIN}'s new code did not set up {failed}, so the previous code "
-                "is running again; see the log"
-            )
-        if failed:
-            raise HomeAssistantError(
-                f"{DOMAIN} did not set up again for {failed}; see the log"
-            )
-
-    async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code)

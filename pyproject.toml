@@ -61,6 +61,7 @@ packages = ["custom_components/unraid_management_agent"]
 [tool.ruff]
 target-version = "py314"
 line-length = 88
+extend-exclude = ["custom_components/unraid_management_agent/hot_reload.py"] # shared file, synced as is
 
 [tool.ruff.lint]
 select = [
@@ -219,7 +220,7 @@ filterwarnings = [
 # Coverage configuration
 [tool.coverage.run]
 source = ["custom_components/unraid_management_agent"]
-omit = ["tests/*", "custom_components/unraid_management_agent/api/*"]
+omit = ["tests/*", "custom_components/unraid_management_agent/api/*", "custom_components/unraid_management_agent/hot_reload.py"]
 branch = false
 
 [tool.coverage.report]
